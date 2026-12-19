@@ -84,16 +84,26 @@ class Sandbox:
             % self.dir)
         (self.bin / "conda").chmod(0o755)
 
-    def env(self):
+    def env(self, env_extra=None):
         e = dict(os.environ)
         e["PATH"] = "%s:%s" % (self.bin, e.get("PATH", ""))
         e["TMPDIR"] = str(self.dir / "tmp")
+        # Rule shells do not inherit ambient TMPDIR (engine allowlist); route
+        # an absolute scratch dir into them via the engine's tmp_dir knob so
+        # scratch/cleanup tests observe the sandbox TMPDIR.
+        e["OXO_FLOW_TMPDIR"] = str(self.dir / "tmp")
         e["OXO_FLOW_STRICT_PLACEHOLDERS"] = "1"
+        if env_extra:
+            for key, value in env_extra.items():
+                if value is None:
+                    e.pop(key, None)
+                else:
+                    e[key] = value
         return e
 
-    def engine(self, *args, expect=0, timeout=180):
+    def engine(self, *args, expect=0, timeout=180, env_extra=None):
         cmd = [OXO] + list(args)
-        p = subprocess.run(cmd, cwd=self.repo, env=self.env(),
+        p = subprocess.run(cmd, cwd=self.repo, env=self.env(env_extra),
                            capture_output=True, text=True, timeout=timeout)
         if expect is not None and p.returncode != expect:
             print("COMMAND FAILED (%s): %s" % (p.returncode, " ".join(cmd)))
@@ -105,12 +115,12 @@ class Sandbox:
                 self.name, expect, p.returncode))
         return p
 
-    def run(self, *extra, expect=0, timeout=180, samples="first:1", j=2):
+    def run(self, *extra, expect=0, timeout=180, samples="first:1", j=2, env_extra=None):
         args = ["run", "main.oxoflow", "-j", str(j), "--skip-env-setup"]
         if samples:
             args += ["--samples", samples]
         args += list(extra)
-        return self.engine(*args, expect=expect, timeout=timeout)
+        return self.engine(*args, expect=expect, timeout=timeout, env_extra=env_extra)
 
     def dry_run(self, *extra, expect=0, samples="first:1", json_out=False):
         args = ["dry-run", "main.oxoflow"]
@@ -235,6 +245,9 @@ def test_default_simpleaf():
         check(sb.out("multiqc", "multiqc_plots").is_dir(), "default: missing multiqc_plots")
         check((sb.repo / "results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml").is_file(),
               "default: missing versions yml")
+        vtext = sb.text("results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml")
+        check('"CONCAT_H5AD":' in vtext and '"QCATCH":' in vtext,
+              "collect_versions: default simpleaf missing CONCAT_H5AD/QCATCH: %s" % vtext[:400])
         check((sb.repo / "results/pipeline_info/methods_description_mqc.yaml").is_file(),
               "default: missing methods description yml")
         methods = sb.text("results/pipeline_info/methods_description_mqc.yaml")
@@ -416,6 +429,138 @@ def test_scratch_concurrency():
         sb.cleanup()
 
 
+def test_scratch_failure_cleanup():
+    # Failure-path EXIT-trap cleanup for the remaining scratch rules.
+    sb = Sandbox("fail-clean-star")
+    try:
+        pre = sb.repo / "refs" / "prebuilt_star"
+        pre.mkdir(parents=True)
+        (pre / "Genome").write_text("STUB\n")
+        (sb.repo / "refs" / "refdata_genes.gtf").write_text(
+            "chr1\ttest\texon\t1\t4\t.\t+\t.\tgene_id \"g1\";\n")
+        sb.control("fail-STAR")
+        p = sb.run("--arg", "aligner=star", "--arg", "protocol=10XV2",
+                   "--arg", "star_index=refs/prebuilt_star",
+                   "--arg", "skip_cellbender=true", "--arg", "skip_fastqc=true",
+                   "--arg", "skip_multiqc=true", "-t", "star_align", j=1, expect=1)
+        check("injected failure" in (p.stdout + p.stderr),
+              "failure cleanup: star_align failure not surfaced")
+        leaks = tmp_leaks(sb, ("star_align.",))
+        check(not leaks, "failure cleanup: star_align scratch leaked: %r" % leaks)
+    finally:
+        sb.cleanup()
+
+    sb = Sandbox("fail-clean-arc-mkref")
+    try:
+        gtf = "chr1\ttest\tgene\t1\t4\t.\t+\t.\tgene_id \"g1\";\n"
+        (sb.repo / "refs" / "refdata.fa").write_text(">chr1\nACGTACGT\n")
+        (sb.repo / "refs" / "cellrangerarc.filtered.gtf").write_text(gtf)
+        sb.control("fail-cellranger-arc")
+        p = sb.run("--arg", "aligner=cellrangerarc", "--arg", "protocol=auto",
+                   "--arg", "skip_cellbender=true", "--arg", "skip_fastqc=true",
+                   "--arg", "skip_multiqc=true", "-t", "cellrangerarc_mkref",
+                   j=1, expect=1)
+        check("injected failure" in (p.stdout + p.stderr),
+              "failure cleanup: cellrangerarc_mkref failure not surfaced")
+        leaks = tmp_leaks(sb, ("cellrangerarc_mkref.",))
+        check(not leaks, "failure cleanup: cellrangerarc_mkref scratch leaked: %r" % leaks)
+    finally:
+        sb.cleanup()
+
+    sb = Sandbox("fail-clean-arc-count")
+    try:
+        raw = sb.repo / "raw"
+        for assay, mates in (("gex", ("R1", "R2")), ("atac", ("R1", "R2", "R3"))):
+            for mate in mates:
+                (raw / ("S1_%s_S1_L001_%s_001.fastq.gz" % (assay, mate))).write_bytes(
+                    gzip.compress(b"@r\nACGT\n+\nIIII\n"))
+        (sb.repo / "refs" / "cellrangerarc_reference").mkdir(parents=True)
+        sb.control("fail-cellranger-arc")
+        p = sb.run("--arg", "aligner=cellrangerarc", "--arg", "protocol=auto",
+                   "--arg", "skip_cellbender=true", "--arg", "skip_fastqc=true",
+                   "--arg", "skip_multiqc=true", "-t", "cellrangerarc_count",
+                   j=1, expect=1)
+        check("injected failure" in (p.stdout + p.stderr),
+              "failure cleanup: cellrangerarc_count failure not surfaced")
+        leaks = tmp_leaks(sb, ("cellrangerarc_count.",))
+        check(not leaks, "failure cleanup: cellrangerarc_count scratch leaked: %r" % leaks)
+    finally:
+        sb.cleanup()
+
+    sb = Sandbox("fail-clean-mkvdjref")
+    try:
+        gtf = "chr1\ttest\tgene\t1\t4\t.\t+\t.\tgene_id \"g1\";\n"
+        (sb.repo / "refs" / "refdata.fa").write_text(">chr1\nACGTACGT\n")
+        (sb.repo / "refs" / "refdata_genes.filtered.gtf").write_text(gtf)
+        sb.control("fail-cellranger")
+        p = sb.run("--arg", "aligner=cellranger", "--arg", "cellranger_multi=true",
+                   "--arg", "skip_cellbender=true", "--arg", "skip_fastqc=true",
+                   "--arg", "skip_multiqc=true", "-t", "cellranger_mkvdjref",
+                   j=1, expect=1)
+        check("injected failure" in (p.stdout + p.stderr),
+              "failure cleanup: cellranger_mkvdjref failure not surfaced")
+        leaks = tmp_leaks(sb, ("cellranger_mkvdjref.",))
+        check(not leaks, "failure cleanup: cellranger_mkvdjref scratch leaked: %r" % leaks)
+    finally:
+        sb.cleanup()
+
+    sb = Sandbox("fail-clean-multiqc")
+    try:
+        d = sb.repo / "results" / "fastqc"
+        d.mkdir(parents=True)
+        (d / "S1_1_fastqc.html").write_text("<html>stub</html>\n")
+        info = sb.repo / "results" / "pipeline_info"
+        info.mkdir(parents=True)
+        for f in ("nf_core_scrnaseq_software_mqc_versions.yml",
+                  "workflow_summary_mqc.yaml", "methods_description_mqc.yaml"):
+            (info / f).write_text("stub: 1\n")
+        sb.control("fail-multiqc")
+        p = sb.run("--arg", "skip_fastqc=true", "--arg", "skip_qcatch=true",
+                   "--arg", "skip_cellbender=true", "-t", "multiqc",
+                   samples="first:1", j=1, expect=1)
+        check("injected failure" in (p.stdout + p.stderr),
+              "failure cleanup: multiqc failure not surfaced")
+        leaks = tmp_leaks(sb, ("multiqc.",))
+        check(not leaks, "failure cleanup: multiqc scratch leaked: %r" % leaks)
+    finally:
+        sb.cleanup()
+
+    sb = Sandbox("fail-clean-cr-count")
+    try:
+        (sb.repo / "refs" / "cellranger_reference").mkdir(parents=True)
+        sb.control("fail-cellranger")
+        p = sb.run("--arg", "aligner=cellranger", "--arg", "protocol=10XV2",
+                   "--arg", "skip_cellbender=true", "--arg", "skip_fastqc=true",
+                   "--arg", "skip_multiqc=true", "-t", "cellranger_count",
+                   j=1, expect=1)
+        check("injected failure" in (p.stdout + p.stderr),
+              "failure cleanup: cellranger_count failure not surfaced")
+        leaks = tmp_leaks(sb, ("cellranger_count.",))
+        check(not leaks, "failure cleanup: cellranger_count scratch leaked: %r" % leaks)
+    finally:
+        sb.cleanup()
+
+    # Relative TMPDIR is rejected fail-closed by every scratch rule before
+    # mktemp; no scratch is created and nothing leaks.
+    sb = Sandbox("tmpdir-relative")
+    try:
+        (sb.repo / "rel_tmp").mkdir()
+        p = sb.run("--arg", "skip_fastqc=true", "--arg", "skip_multiqc=true",
+                   "--arg", "skip_cellbender=true", "--arg", "skip_qcatch=true",
+                   samples="first:1", expect=1,
+                   env_extra={"TMPDIR": "rel_tmp", "OXO_FLOW_TMPDIR": None,
+                              "OXO_FLOW_ENV_PASSTHROUGH": "TMPDIR"})
+        out = p.stdout + p.stderr
+        check("TMPDIR must be an absolute path" in out,
+              "relative TMPDIR: expected fail-closed diagnostic: %s" % out[-800:])
+        check(not any((sb.repo / "rel_tmp").iterdir()),
+              "relative TMPDIR: scratch created despite guard")
+        leaks = tmp_leaks(sb, ("simpleaf_quant.", "qcatch."))
+        check(not leaks, "relative TMPDIR: scratch leaked: %r" % leaks)
+    finally:
+        sb.cleanup()
+
+
 def test_simpleaf_gates():
     # (a) skip_cellbender=true -> raw chain, 10XV4 mappings, multiqc title
     sb = Sandbox("sf-gates")
@@ -588,6 +733,9 @@ def test_simpleaf_gates():
         check("my_source" in fixed and "my source" not in fixed,
               "gtf_source_fix: source field spaces not rewritten")
         check(len(sb.calls("gawk")) >= 1, "gtf_source_fix: gawk not invoked")
+        vtext = sb.text("results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml")
+        check('"GTF_SOURCE_FIX":' in vtext and "gawk: 5.3.1" in vtext,
+              "collect_versions: gtf_source_fix=true did not emit GTF_SOURCE_FIX")
     finally:
         sb.cleanup()
 
@@ -622,6 +770,9 @@ def test_kallisto_branches():
               "kb standard: conversion inputs wrong")
         check(sb.out("kallisto", "S1.count", "counts_unfiltered", "cells_x_genes.mtx").is_file(),
               "kb standard: count output missing")
+        vtext = sb.text("results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml")
+        check('"CONCAT_H5AD":' in vtext,
+              "collect_versions: kallisto standard omitted CONCAT_H5AD")
         check(sb.out("kallisto", "mtx_conversions", "S1", "S1_filtered_matrix.h5ad").is_file(),
               "kb standard: filtered h5ad missing")
         check(sb.out("kallisto", "mtx_conversions", "S1", "S1_filtered_matrix.seurat.rds").is_file(),
@@ -836,6 +987,9 @@ def test_star_branches():
               "seq_center: expected exact RG tokens without literal quotes, got %r" % rg_tokens)
         check(not any(("'" in a or '"' in a) for a in al[0]["args"]),
               "seq_center: literal quote reached STAR argv: %r" % al[0]["args"])
+        vtext = sb.text("results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml")
+        check('"CONCAT_H5AD":' in vtext,
+              "collect_versions: star dropseq (raw concat runs) omitted CONCAT_H5AD")
         check(not sb.out("star", "S1", "S1.Aligned.sortedByCoord.out.bam").exists(),
               "star save_align_intermeds=false: BAM should not be published")
         st_mtx = [c for c in sb.calls("python3") if "script=mtx_to_h5ad_star.py" in c["extra"]]
@@ -873,6 +1027,8 @@ def test_star_branches():
             check('"CELLBENDER_REMOVEBACKGROUND":' not in vtext
                   and '"ANNDATA_BARCODES":' not in vtext and '"STAR_ALIGN":' in vtext,
                   "collect_versions: star smartseq cellbender block reported despite skip")
+            check('"CONCAT_H5AD":' not in vtext,
+                  "collect_versions: star smartseq reported CONCAT_H5AD despite all concat rules skipped")
     finally:
         sb.cleanup()
 
@@ -1047,7 +1203,8 @@ def test_proprietary_boundary():
               "cellranger count: mkgtf attributes wrong")
         check(len(mkref) == 1 and "genome=cellranger_reference" in mkref[0]["extra"],
               "cellranger count: mkref args wrong: %r" % [c["extra"] for c in mkref])
-        check(len(count) == 1 and "chem=10XV2" in count[0]["extra"]
+        check(len(count) == 1 and "chem=SC3Pv2" in count[0]["extra"]
+              and flag_value(count[0]["args"], "--chemistry") == "SC3Pv2"
               and "bam=true" in count[0]["extra"] and "expect= " in count[0]["extra"],
               "cellranger count: args wrong: %r" % [c["extra"] for c in count])
         import re
@@ -1381,6 +1538,106 @@ def test_proprietary_boundary():
         sb.cleanup()
 
 
+def test_cellranger_prebuilt_vdj():
+    cols = ["sample", "vdj_fastq_1", "vdj_fastq_2", "ab_fastq_1", "ab_fastq_2",
+            "beam_fastq_1", "beam_fastq_2", "crispr_fastq_1", "crispr_fastq_2",
+            "cmo_fastq_1", "cmo_fastq_2"]
+
+    def setup(sb):
+        pre = sb.repo / "refs" / "prebuilt_cr"
+        (pre / "fasta").mkdir(parents=True)
+        (pre / "fasta" / "genome.fa").write_text(">chr1\nACGT\n")
+        (pre / "reference.json").write_text("{}\n")
+        extra = sb.repo / "test" / "fixtures" / "multi"
+        extra.mkdir(parents=True)
+        for mate, src in (("R1", "S1_R1.fastq.gz"), ("R2", "S1_R2.fastq.gz")):
+            shutil.copy(sb.repo / "test" / "fixtures" / "raw" / src,
+                        extra / ("S1_vdj_%s.fastq.gz" % mate))
+        s1 = {"sample": "S1",
+              "vdj_fastq_1": "test/fixtures/multi/S1_vdj_R1.fastq.gz",
+              "vdj_fastq_2": "test/fixtures/multi/S1_vdj_R2.fastq.gz"}
+        rows = ["\t".join(cols), "\t".join(s1.get(c, "") for c in cols),
+                "S2" + "\t" * (len(cols) - 1)]
+        (sb.repo / "refs" / "cellranger_multi_metadata.tsv").write_text("\n".join(rows) + "\n")
+
+    common = ["--arg", "aligner=cellranger", "--arg", "cellranger_multi=true",
+              "--arg", "build_cellranger_index=false",
+              "--arg", "skip_cellbender=true", "--arg", "skip_fastqc=true",
+              "--arg", "skip_multiqc=true"]
+
+    # Prebuilt GEX + VDJ FASTQs + skip=false: mkgtf and mkvdjref must run even
+    # with build_cellranger_index=false; mkref stays skipped.
+    sb = Sandbox("cr-multi-prebuilt-vdj")
+    try:
+        setup(sb)
+        p = sb.run(*common,
+                   "--arg", "cellranger_multi_gex_reference=refs/prebuilt_cr",
+                   timeout=240)
+        if p.returncode != 0:
+            return
+        cr = sb.calls("cellranger")
+        mkgtf = [c for c in cr if "sub=mkgtf" in c["extra"]]
+        mkref = [c for c in cr if "sub=mkref" in c["extra"]]
+        mkv = [c for c in cr if "sub=mkvdjref" in c["extra"]]
+        multis = [c for c in cr if "sub=multi" in c["extra"]]
+        check(len(mkgtf) == 1,
+              "prebuilt GEX+VDJ: cellranger_mkgtf did not run with build=false: %r" %
+              [c["extra"] for c in cr])
+        check(len(mkref) == 0, "prebuilt GEX+VDJ: mkref should stay skipped")
+        check(len(mkv) == 1 and "genome=cellranger_vdj_reference" in mkv[0]["extra"],
+              "prebuilt GEX+VDJ: mkvdjref did not run/build plain genome: %r" %
+              [c["extra"] for c in mkv])
+        check(len(multis) == 1 and "prebuilt_cr" in multis[0]["extra"]
+              and "cellranger_vdj_reference" in multis[0]["extra"]
+              and "[vdj]" in multis[0]["extra"],
+              "prebuilt GEX+VDJ: multi config/references wrong: %r" %
+              [c["extra"] for c in multis])
+        check(sb.out("cellranger", "multi", "S1", "outs", "web_summary.html").is_file(),
+              "prebuilt GEX+VDJ: multi output missing")
+        vtext = sb.text("results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml")
+        check('"CELLRANGER_MKGTF":' in vtext and '"CELLRANGER_MKVDJREF":' in vtext
+              and '"CELLRANGER_MULTI":' in vtext,
+              "collect_versions: prebuilt GEX+VDJ missing MKGTF/MKVDJREF/MULTI")
+        check('"CELLRANGER_MKREF":' not in vtext and '"CELLRANGER_COUNT":' not in vtext,
+              "collect_versions: prebuilt GEX+VDJ wrongly reports MKREF/COUNT")
+    finally:
+        sb.cleanup()
+
+    # Missing GEX override in build=false mode fails closed (no multi output).
+    sb = Sandbox("cr-multi-prebuilt-vdj-missing-gex")
+    try:
+        setup(sb)
+        p = sb.run(*common, expect=1, timeout=240)
+        out = p.stdout + p.stderr
+        check("cellranger multi GEX reference not found" in out,
+              "prebuilt GEX missing override: expected fail-closed GEX diagnostic: %s" % out[-800:])
+        check(not sb.out("cellranger", "multi", "S1", "outs", "web_summary.html").exists(),
+              "prebuilt GEX missing override: published multi output")
+    finally:
+        sb.cleanup()
+
+    # skip_vdj=true with VDJ FASTQs + prebuilt GEX: mkgtf/mkvdjref skipped;
+    # missing VDJ reference fails closed before any multi output.
+    sb = Sandbox("cr-multi-prebuilt-vdj-skip-guard")
+    try:
+        setup(sb)
+        p = sb.run(*common,
+                   "--arg", "cellranger_multi_gex_reference=refs/prebuilt_cr",
+                   "--arg", "skip_cellrangermulti_vdjref=true",
+                   expect=1, timeout=240)
+        out = p.stdout + p.stderr
+        check("has VDJ FASTQs but no VDJ reference" in out,
+              "prebuilt GEX + skip_vdj: expected VDJ guard diagnostic: %s" % out[-800:])
+        checks = [c for c in sb.calls("cellranger")
+                  if any(s in c["extra"] for s in ("sub=mkgtf", "sub=mkref", "sub=mkvdjref", "sub=multi"))]
+        check(not checks, "prebuilt GEX + skip_vdj: builder/multi invoked: %r" %
+              [c["extra"] for c in checks])
+        check(not sb.out("cellranger", "multi", "S1", "outs", "web_summary.html").exists(),
+              "prebuilt GEX + skip_vdj: published multi output")
+    finally:
+        sb.cleanup()
+
+
 def test_cellbender_fail_closed():
     # Tool exits 0 without writing -> rule must fail, not fake a green.
     sb = Sandbox("cb-empty")
@@ -1495,6 +1752,18 @@ def test_dryrun_branch_matrix():
               and plan_has(pt, "cellranger_mkvdjref", "skip"),
               "dry cr multi prebuilt GEX: index builders not skipped")
 
+        # prebuilt GEX + VDJ build (skip_cellrangermulti_vdjref=false): mkgtf
+        # and mkvdjref are scheduled even though mkref is skipped.
+        pt = plan("--arg", "aligner=cellranger", "--arg", "cellranger_multi=true",
+                  "--arg", "build_cellranger_index=false",
+                  "--arg", "cellranger_multi_gex_reference=refs/prebuilt_cr")
+        check(plan_has(pt, "cellranger_multi_cohort_S1", "run"),
+              "dry cr multi prebuilt GEX+VDJ: cellranger_multi not scheduled")
+        check(plan_has(pt, "cellranger_mkgtf", "run")
+              and plan_has(pt, "cellranger_mkvdjref", "run")
+              and plan_has(pt, "cellranger_mkref", "skip"),
+              "dry cr multi prebuilt GEX+VDJ: mkgtf/mkvdjref/mkref gating wrong")
+
         # cellrangerarc prebuilt reference branch
         pt = plan("--arg", "aligner=cellrangerarc", "--arg", "build_cellranger_index=false",
                   "--arg", "cellrangerarc_reference=refs/prebuilt_arc",
@@ -1586,10 +1855,12 @@ def test_dryrun_branch_matrix():
 TESTS = [
     test_default_simpleaf,
     test_scratch_concurrency,
+    test_scratch_failure_cleanup,
     test_simpleaf_gates,
     test_kallisto_branches,
     test_star_branches,
     test_proprietary_boundary,
+    test_cellranger_prebuilt_vdj,
     test_cellbender_fail_closed,
     test_dryrun_branch_matrix,
 ]

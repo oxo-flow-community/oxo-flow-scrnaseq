@@ -549,6 +549,8 @@ def cmd_cellranger(args):
             die("cellranger multi: missing id/csv")
         maybe_slow("cellranger", "multi")
         text = open(csv).read()
+        if any(not ln.strip() for ln in text.splitlines()):
+            die("cellranger multi: config contains blank lines (upstream strips them)")
         lines = [ln.strip() for ln in text.splitlines()]
         # validate references referenced in the config exist
         for line in lines:

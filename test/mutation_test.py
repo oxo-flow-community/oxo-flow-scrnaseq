@@ -105,7 +105,7 @@ def mut_rerun_cleanup(repo):
 
 def mut_simpleaf_shared_scratch(repo):
     replace(repo / "main.oxoflow",
-            'WORK=$(mktemp -d "${TMPDIR:-/tmp}/simpleaf_quant.{sample}.XXXXXX")\n'
+            'WORK=$(mktemp -d "$SCRATCH_ROOT/simpleaf_quant.{sample}.XXXXXX")\n'
             "trap 'bash \"$CLEANUP_SCRIPT\" \"$WORK\"' EXIT\n"
             'cd "$WORK"\n'
             'export ALEVIN_FRY_HOME="$WORK"',
@@ -150,6 +150,20 @@ def mut_star_rg_quotes(repo):
             'run_star --outSAMattrRGline "ID:{sample}" "\'SM:{sample}\'"')
 
 
+def mut_mkgtf_vdj_gate(repo):
+    replace(repo / "main.oxoflow",
+            "when = \"config.aligner == 'cellranger' && (config.build_cellranger_index || "
+            "(config.cellranger_multi && config.cellranger_multi_vdj_reference == '' && "
+            "!config.skip_cellrangermulti_vdjref))\"",
+            "when = \"config.aligner == 'cellranger' && config.build_cellranger_index\"")
+
+
+def mut_cr_count_chemistry(repo):
+    replace(repo / "main.oxoflow",
+            '--chemistry "$CHEM" --create-bam {config.save_align_intermeds}',
+            '--chemistry {config.protocol} --create-bam {config.save_align_intermeds}')
+
+
 def main():
     # Static / offline mutations.
     run_case("strict-mode-removed", mut_strict, ["test/check_contract.py"])
@@ -183,6 +197,12 @@ def main():
     run_case("star-rg-literal-quotes", mut_star_rg_quotes,
              ["test/run_branches.py"],
              {"SCRNASEQ_TEST_ONLY": "test_star_branches"})
+    run_case("cellranger-mkgtf-vdj-gate", mut_mkgtf_vdj_gate,
+             ["test/run_branches.py"],
+             {"SCRNASEQ_TEST_ONLY": "test_cellranger_prebuilt_vdj"})
+    run_case("cellranger-count-chemistry", mut_cr_count_chemistry,
+             ["test/run_branches.py"],
+             {"SCRNASEQ_TEST_ONLY": "test_proprietary_boundary"})
     if failures:
         print("\n%d MUTATION FAILURE(S):" % len(failures))
         for f in failures:

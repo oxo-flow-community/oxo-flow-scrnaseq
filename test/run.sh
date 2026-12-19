@@ -49,15 +49,18 @@ grep -Eq '^  [0-9]+\. cellranger_count_cohort_S1  \[skip:' /tmp/oxo-dryrun-multi
 rm -f /tmp/oxo-dryrun-multi-$$.txt
 
 echo "==> dry-run cellranger_multi with prebuilt GEX reference and build_cellranger_index=false"
+echo "    (VDJ reference build still scheduled: mkgtf+mkvdjref run, mkref skipped)"
 "$OXO" dry-run main.oxoflow --samples first:1 --arg aligner=cellranger \
     --arg cellranger_multi=true --arg build_cellranger_index=false \
     --arg cellranger_multi_gex_reference=refs/prebuilt_cr \
-    --arg skip_cellrangermulti_vdjref=true > /tmp/oxo-dryrun-multipre-$$.txt 2>&1
+    > /tmp/oxo-dryrun-multipre-$$.txt 2>&1
 grep -Eq '^  [0-9]+\. cellranger_multi_cohort_S1  \[run:' /tmp/oxo-dryrun-multipre-$$.txt \
     || { echo "cellranger_multi not planned with prebuilt GEX ref"; exit 1; }
-for gated in cellranger_mkgtf cellranger_mkref cellranger_mkvdjref; do
-    grep -Eq "^  [0-9]+\. ${gated}  \[skip:" /tmp/oxo-dryrun-multipre-$$.txt \
-        || { echo "${gated} not skipped with build_cellranger_index=false/prebuilt GEX"; exit 1; }
+grep -Eq '^  [0-9]+\. cellranger_mkref  \[skip:' /tmp/oxo-dryrun-multipre-$$.txt \
+    || { echo "cellranger_mkref not skipped with build_cellranger_index=false"; exit 1; }
+for gated in cellranger_mkgtf cellranger_mkvdjref; do
+    grep -Eq "^  [0-9]+\. ${gated}  \[run:" /tmp/oxo-dryrun-multipre-$$.txt \
+        || { echo "${gated} not scheduled for prebuilt GEX + VDJ ref build"; exit 1; }
 done
 rm -f /tmp/oxo-dryrun-multipre-$$.txt
 
@@ -77,6 +80,18 @@ if grep -F -q '{sample}' /tmp/oxo-debug-$$.txt || grep -F -q '{config.' /tmp/oxo
     exit 1
 fi
 rm -f /tmp/oxo-debug-$$.txt
+
+echo "==> debug: cellranger_count maps protocol 10XV2 to SC3Pv2 (never raw --chemistry 10XV2)"
+"$OXO" debug main.oxoflow -r cellranger_count > /tmp/oxo-debug-cr-$$.txt 2>&1
+grep -F -q '10XV2) CHEM="SC3Pv2"' /tmp/oxo-debug-cr-$$.txt \
+    || { echo "cellranger_count debug missing SC3Pv2 mapping"; exit 1; }
+grep -F -q -- '--chemistry "$CHEM"' /tmp/oxo-debug-cr-$$.txt \
+    || { echo "cellranger_count debug does not pass mapped \$CHEM"; exit 1; }
+if grep -F -q -- '--chemistry 10XV2' /tmp/oxo-debug-cr-$$.txt; then
+    echo "cellranger_count debug still passes raw protocol as chemistry"
+    exit 1
+fi
+rm -f /tmp/oxo-debug-cr-$$.txt
 
 echo "==> executed branch tests (all feasible aligners, multiome stubs, QC, failure/rerun)"
 OXO="$OXO" "$PYTHON" test/run_branches.py

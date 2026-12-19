@@ -191,23 +191,44 @@ for needle in ("scanpy: 1.10.2", "anndata: 0.11.4", "pandas: 2.3.0",
                "cellbender: 0.3.2", "multiqc: 1.34", "simpleaf: 0.19.5"):
     check(needle in versions_shell, "collect_versions missing honest version: %s" % needle)
 check("SeuratObject: 5.5.0" not in versions_shell, "collect_versions still claims unavailable SeuratObject 5.5.0")
-for needle in ('"CELLRANGER_MULTI":', '"CELLRANGER_MKVDJREF":',
+for needle in ('"CELLRANGER_MULTI":', '"CELLRANGER_MKVDJREF":', '"GTF_SOURCE_FIX":',
                'if [ "{config.skip_qcatch}" != "true" ]', "STAR_DETAILS_SKIP"):
     check(needle in versions_shell,
           "collect_versions missing conditional/accurate block: %s" % needle)
+check('if [ "{config.aligner}" = "simpleaf" ] || [ "{config.protocol}" = "smartseq" ]' not in versions_shell,
+      "collect_versions still suppresses CONCAT_H5AD for simpleaf/smartseq")
+check("CONCAT_RAN=0" in versions_shell and 'if [ "{config.gtf_source_fix}" = "true" ]' in versions_shell,
+      "collect_versions CONCAT_RAN / GTF_SOURCE_FIX gating missing")
 
 # Blocking review fixes are encoded in the workflow/helpers/docs.
 scratch_rules = [
-    "simpleaf_quant", "qcatch", "cellranger_multi", "cellrangerarc_count",
-    "cellrangerarc_mkref", "cellranger_mkvdjref", "star_align",
-    "cellbender_removebackground", "multiqc",
+    "simpleaf_quant", "qcatch", "cellranger_multi", "cellranger_count",
+    "cellrangerarc_count", "cellrangerarc_mkref", "cellranger_mkvdjref",
+    "star_align", "cellbender_removebackground", "multiqc",
 ]
 for name in scratch_rules:
     shell = by_name[name]["shell"]
-    check('mktemp -d "${TMPDIR:-/tmp}/' in shell,
-          "%s: missing per-instance mktemp -d under TMPDIR" % name)
+    check('WORK=$(mktemp -d "$SCRATCH_ROOT/' in shell,
+          "%s: missing per-instance mktemp -d under SCRATCH_ROOT" % name)
+    check("TMPDIR must be an absolute path" in shell
+          and '[ -d "$SCRATCH_ROOT" ]' in shell,
+          "%s: missing absolute-TMPDIR fail-closed guard" % name)
     check("trap 'bash \"$CLEANUP_SCRIPT\" \"$WORK\"' EXIT" in shell,
           "%s: missing EXIT trap to cleanup_scratch.sh" % name)
+check("--chemistry {config.protocol}" not in by_name["cellranger_count"]["shell"],
+      "cellranger_count still passes raw protocol as chemistry")
+for proto, chem in (("10XV1", "SC3Pv1"), ("10XV2", "SC3Pv2"),
+                    ("10XV3", "SC3Pv3"), ("10XV4", "SC3Pv4")):
+    check('%s) CHEM="%s"' % (proto, chem) in by_name["cellranger_count"]["shell"],
+          "cellranger_count missing protocol mapping %s -> %s" % (proto, chem))
+check('--chemistry "$CHEM"' in by_name["cellranger_count"]["shell"],
+      "cellranger_count does not pass mapped $CHEM")
+mkgtf_when = by_name["cellranger_mkgtf"].get("when", "")
+check("config.build_cellranger_index ||" in mkgtf_when
+      and "config.cellranger_multi" in mkgtf_when
+      and "config.cellranger_multi_vdj_reference == ''" in mkgtf_when
+      and "!config.skip_cellrangermulti_vdjref" in mkgtf_when,
+      "cellranger_mkgtf when gate does not cover VDJ reference build: %r" % mkgtf_when)
 check("\nexport ALEVIN_FRY_HOME=." not in by_name["simpleaf_quant"]["shell"],
       "simpleaf_quant still uses shared ALEVIN_FRY_HOME=.")
 check('export ALEVIN_FRY_HOME="$WORK"' in by_name["simpleaf_quant"]["shell"],
@@ -236,6 +257,21 @@ check('if [ -n "{meta.beam_fastq_1}" ] || [ -n "{meta.beam_fastq_2}" ]; then' in
       "cellranger_multi BEAM/Antigen Capture is not fail-closed")
 check("./fastq_all/beam,,Antigen Capture" not in cm_shell,
       "cellranger_multi still emits an Antigen Capture library row")
+check("\n        echo\n" not in cm_shell,
+      "cellranger_multi config still writes blank separator lines")
+count_shell = by_name["cellranger_count"]["shell"]
+check('$WORK/fastq_all' in count_shell and '--fastqs "$WORK/fastq_all"' in count_shell
+      and '--transcriptome "$TRANS_ABS"' in count_shell,
+      "cellranger_count staging/transcriptome is not scratch-scoped/absolute")
+check("cleaned explicitly at the end" not in readme and "TMPDIR" in readme
+      and "absolute `TMPDIR`" in readme,
+      "README does not document the absolute-TMPDIR scratch guard")
+check("qcetch" not in readme, "README still has the qcetch typo")
+check("glibc 2.28" not in readme and "glibc 2.17" in readme,
+      "README glibc version disagrees with envs/README-envs.txt (2.17)")
+check("VDJ FASTQs without an override still build" in readme
+      and "prebuilt GEX + VDJ FASTQs + `skip=false`" in readme,
+      "README does not document the prebuilt-GEX + VDJ build path")
 bc_helper = read("scripts/cellranger_multi_barcodes.py")
 for needle in ("sample,multiplexed_sample_id,", "description[,cmo_ids]", "sample_id", "cmo_ids", "--require-cmo"):
     check(needle in bc_helper, "barcode helper missing documented schema element: %s" % needle)
