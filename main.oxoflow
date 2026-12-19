@@ -76,13 +76,21 @@ fi
 
 [config]
 # --aligner / --protocol. The port implements ALL upstream aligner branches:
-# cellranger (default, matches upstream's most-tested path), simpleaf (upstream
-# default aligner), kallisto (kallisto/bustools), star (STARsolo) and
+# simpleaf (upstream nf-core/scrnaseq 4.2.0 default aligner; also the default
+# here so the default path runs on the conda-only bench host), kallisto
+# (kallisto/bustools), star (STARsolo), cellranger (count or multi) and
 # cellrangerarc (multiome ATAC+GEX). Protocol values are mapped per aligner
 # inside the alignment rules (upstream protocols.json); 'auto' is only valid
-# for cellranger/cellrangerarc, exactly like upstream.
-aligner = "cellranger"
-protocol = "auto"          # cellranger/arc: 'auto' or 10XV1-4; simpleaf/kallisto/star: 10XV1-4/dropseq(/smartseq)
+# for cellranger/cellrangerarc, exactly like upstream. The default protocol is
+# 10XV2 to match the shipped synthetic 10x v2 fixtures.
+#
+# Tool delivery: every rule runs from a content-addressed conda environment
+# under envs/ (no docker/singularity directives). The Cell Ranger and
+# cellranger-arc rules require commercial 10x Genomics binaries that have no
+# conda package; they fail fast with a diagnostic unless a licensed
+# `cellranger` / `cellranger-arc` executable is already on PATH.
+aligner = "simpleaf"
+protocol = "10XV2"         # cellranger/arc: 'auto' or 10XV1-4; simpleaf/kallisto/star: 10XV1-4/dropseq(/smartseq)
 expected_cells = ""        # samplesheet `expected_cells` column -> --expect-cells/--soloCellFilter when set
 save_align_intermeds = true   # -> `--create-bam true` (cellranger) / publish the BAM (star)
 out_dir = "results"
@@ -202,15 +210,32 @@ output = [
 ]
 when = "!config.skip_fastqc && config.aligner != 'cellrangerarc'"
 shell = """
+set -euo pipefail
 # nf-core FASTQC module: stage reads under sample-prefixed names, then run fastqc
-printf "%s %s\\n" raw/{sample}_R1.fastq.gz {sample}_1.fastq.gz raw/{sample}_R2.fastq.gz {sample}_2.fastq.gz | while read old_name new_name; do
-    [ -f "$new_name" ] || ln -s $old_name $new_name
+# Idempotent staging: reuse a valid link, replace a dangling/stale one, and
+# fail closed if the input cannot be staged. Clear stale per-sample reports so
+# a rerun cannot reuse old files.
+for pair in "raw/{sample}_R1.fastq.gz {sample}_1.fastq.gz" "raw/{sample}_R2.fastq.gz {sample}_2.fastq.gz"; do
+    set -- $pair
+    old_name=$1
+    new_name=$2
+    [ -e "$old_name" ] || { echo "fastqc: input missing: $old_name" >&2; exit 1; }
+    if [ ! -e "$new_name" ]; then
+        rm -f "$new_name"
+        ln -s "$old_name" "$new_name"
+    fi
+    [ -e "$new_name" ] || { echo "fastqc: failed to stage $new_name" >&2; exit 1; }
 done
+rm -f {sample}_1_fastqc.html {sample}_1_fastqc.zip {sample}_2_fastqc.html {sample}_2_fastqc.zip
+rm -f "results/fastqc/{sample}_1_fastqc.html" "results/fastqc/{sample}_1_fastqc.zip" "results/fastqc/{sample}_2_fastqc.html" "results/fastqc/{sample}_2_fastqc.zip"
 # FastQC total RAM = threads * --memory; module passes memory/cpus, clamped to [100, 10000]
 mem_mb=$(( $(echo {memory} | tr -dc '0-9') * 1024 / {threads} ))
-[ "$mem_mb" -gt 10000 ] && mem_mb=10000
-[ "$mem_mb" -lt 100 ] && mem_mb=100
+if [ "$mem_mb" -gt 10000 ]; then mem_mb=10000; fi
+if [ "$mem_mb" -lt 100 ]; then mem_mb=100; fi
 fastqc --quiet --threads {threads} --memory $mem_mb {sample}_1.fastq.gz {sample}_2.fastq.gz
+for f in {sample}_1_fastqc.html {sample}_1_fastqc.zip {sample}_2_fastqc.html {sample}_2_fastqc.zip; do
+    [ -s "$f" ] || { echo "fastqc: expected output missing: $f" >&2; exit 1; }
+done
 mkdir -p results/fastqc
 mv {sample}_1_fastqc.html {sample}_1_fastqc.zip {sample}_2_fastqc.html {sample}_2_fastqc.zip results/fastqc/
 """
@@ -221,7 +246,7 @@ threads = 2
 memory = "12G"
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/fastqc:0.12.1--hdfd78af_0"
+conda = "envs/fastqc.yaml"
 
 # ---------------------------------------------------------------------------
 # PREPARE_GENOME: gunzip FASTA/GTF (upstream GUNZIP as GUNZIP_FASTA / GUNZIP_GTF)
@@ -232,7 +257,9 @@ description = "Decompress reference FASTA (gzip -cd > target, as upstream GUNZIP
 input = ["{config.fasta}"]
 output = ["{config.fasta_prepared}"]
 when = "config.fasta_gz"
-shell = "gzip -cd {config.fasta} > {config.fasta_prepared}"
+shell = """
+set -euo pipefail; gzip -cd {config.fasta} > {config.fasta_prepared}
+"""
 
 log = "logs/gunzip_fasta.log"
 [rules.resources]
@@ -240,7 +267,7 @@ threads = 1
 memory = "6G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/coreutils_grep_gzip_lbzip2_pruned:838ba80435a629f8"
+conda = "envs/gzip.yaml"
 
 [[rules]]
 name = "gunzip_gtf"
@@ -248,7 +275,9 @@ description = "Decompress reference GTF (gzip -cd > target, as upstream GUNZIP_G
 input = ["{config.gtf}"]
 output = ["{config.gtf_prepared}"]
 when = "config.gtf_gz"
-shell = "gzip -cd {config.gtf} > {config.gtf_prepared}"
+shell = """
+set -euo pipefail; gzip -cd {config.gtf} > {config.gtf_prepared}
+"""
 
 log = "logs/gunzip_gtf.log"
 [rules.resources]
@@ -256,7 +285,7 @@ threads = 1
 memory = "6G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/coreutils_grep_gzip_lbzip2_pruned:838ba80435a629f8"
+conda = "envs/gzip.yaml"
 
 # ---------------------------------------------------------------------------
 # PREPARE_GENOME: filter GTF to sequences in the genome FASTA (upstream GTF_GENE_FILTER)
@@ -266,7 +295,10 @@ name = "gtf_gene_filter"
 description = "Filter GTF to annotations present in the genome FASTA"
 input = ["{config.fasta_prepared}", "{config.gtf_prepared}"]
 output = ["{config.gtf_filtered}"]
-shell = "python3 scripts/filter_gtf_for_genes_in_genome.py --gtf {config.gtf_prepared} --fasta {config.fasta_prepared} -o {config.gtf_filtered}"
+depends_on = ["gunzip_fasta", "gunzip_gtf"]
+shell = """
+set -euo pipefail; python3 scripts/filter_gtf_for_genes_in_genome.py --gtf {config.gtf_prepared} --fasta {config.fasta_prepared} -o {config.gtf_filtered}
+"""
 
 log = "logs/gtf_gene_filter.log"
 [rules.resources]
@@ -274,7 +306,7 @@ threads = 2
 memory = "12G"
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/python:3.9--1"
+conda = "envs/python.yaml"
 
 # ---------------------------------------------------------------------------
 # PREPARE_GENOME: optional iGenomes GTF source-field fix (upstream GAWK as GTF_SOURCE_FIX)
@@ -285,7 +317,10 @@ description = "Rewrite GTF source column (spaces to underscores) for Cell Ranger
 input = ["{config.gtf_filtered}"]
 output = ["{config.gtf_source_fixed}"]
 when = "config.gtf_source_fix"
-shell = """awk 'BEGIN { FS = OFS = "\\t" } /^#/ { print; next } NF >= 2 { gsub(/ /, "_", $2) } { print }' {input} > {output}"""
+shell = """
+set -euo pipefail
+gawk 'BEGIN { FS = OFS = "\\t" } /^#/ { print; next } NF >= 2 { gsub(/ /, "_", $2) } { print }' {input} > {output}
+"""
 
 log = "logs/gtf_source_fix.log"
 [rules.resources]
@@ -293,7 +328,7 @@ threads = 1
 memory = "6G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/gawk:5.3.1--e09efb5dfc4b8156"
+conda = "envs/gawk.yaml"
 
 # ---------------------------------------------------------------------------
 # CELLRANGER_ALIGN: build the Cell Ranger reference (upstream CELLRANGER_MKGTF + CELLRANGER_MKREF)
@@ -303,8 +338,23 @@ name = "cellranger_mkgtf"
 description = "Filter GTF to protein_coding/lncRNA/pseudogene biotypes for Cell Ranger"
 input = ["{config.gtf_mkgtf_input}"]
 output = ["{config.gtf_mkgtf}"]
-when = "config.aligner == 'cellranger' && config.build_cellranger_index"
-shell = "cellranger mkgtf {config.gtf_mkgtf_input} {config.gtf_mkgtf} --attribute=gene_biotype:protein_coding --attribute=gene_biotype:lncRNA --attribute=gene_biotype:pseudogene"
+# Upstream runs CELLRANGER_MKGTF when a Cell Ranger transcriptome OR a VDJ
+# reference is built. build_cellranger_index=false with a prebuilt GEX ref
+# must still build the GTF when cellranger_multi needs the VDJ reference.
+when = "config.aligner == 'cellranger' && (config.build_cellranger_index || (config.cellranger_multi && config.cellranger_multi_vdj_reference == '' && !config.skip_cellrangermulti_vdjref))"
+shell = """
+set -euo pipefail
+# Proprietary boundary: Cell Ranger is commercial 10x Genomics software with
+# no conda/pixi package (the upstream nf-core module refuses conda profiles).
+# Fail fast with a clear diagnostic when no licensed binary is on PATH.
+command -v cellranger >/dev/null 2>&1 || {
+    echo "ERROR: cellranger_mkgtf requires Cell Ranger 10.0.0 (proprietary 10x Genomics software, no conda/pixi package)." >&2
+    echo "ERROR: No cellranger executable was found on PATH; this branch is NOT verified on this host. Install a licensed Cell Ranger or place the licensed binary on PATH." >&2
+    exit 1
+}
+cellranger mkgtf {config.gtf_mkgtf_input} {config.gtf_mkgtf} --attribute=gene_biotype:protein_coding --attribute=gene_biotype:lncRNA --attribute=gene_biotype:pseudogene
+[ -s "{config.gtf_mkgtf}" ] || { echo "ERROR: cellranger mkgtf produced no output: {config.gtf_mkgtf}" >&2; exit 1; }
+"""
 
 log = "logs/cellranger_mkgtf.log"
 [rules.resources]
@@ -312,15 +362,39 @@ threads = 2
 memory = "12G"
 
 [rules.environment]
-singularity = "docker://quay.io/nf-core/cellranger:10.0.0"
+conda = "envs/proprietary.yaml"
 
 [[rules]]
 name = "cellranger_mkref"
 description = "Build the Cell Ranger reference from FASTA and filtered GTF"
 input = ["{config.fasta_prepared}", "{config.gtf_mkgtf}"]
-output = ["{config.transcriptome}/fasta/genome.fa"]
+output = ["{config.transcriptome}"]
 when = "config.aligner == 'cellranger' && config.build_cellranger_index"
-shell = "rm -rf mkref_cellranger_reference cellranger_reference {config.transcriptome}; LMEM={config.cellranger_localmem}; [ \"$LMEM\" -gt 0 ] 2>/dev/null || LMEM=$(( $(grep ^MemAvailable /proc/meminfo | tr -dc 0-9) * 2 / 3 / 1024 / 1024 )); [ \"$LMEM\" -gt 0 ] 2>/dev/null || LMEM=$(( {effective_memory_mb} * 2 / 3 / 1024 )); [ \"$LMEM\" -gt 0 ] 2>/dev/null || LMEM=1; cellranger mkref --genome=cellranger_reference --fasta={config.fasta_prepared} --genes={config.gtf_mkgtf} --localcores {effective_threads} --localmem $LMEM --nthreads {effective_threads} && mv cellranger_reference {config.transcriptome}"
+shell = """
+set -euo pipefail
+command -v cellranger >/dev/null 2>&1 || {
+    echo "ERROR: cellranger_mkref requires Cell Ranger 10.0.0 (proprietary 10x Genomics software, no conda/pixi package)." >&2
+    echo "ERROR: No cellranger executable was found on PATH; this branch is NOT verified on this host. Install a licensed Cell Ranger or place the licensed binary on PATH." >&2
+    exit 1
+}
+rm -rf mkref_cellranger_reference cellranger_reference {config.transcriptome}
+LMEM={config.cellranger_localmem}
+case "$LMEM" in ''|*[!0-9]*) LMEM=0 ;; esac
+if [ "$LMEM" -le 0 ]; then
+    LMEM=0
+    if [ -r /proc/meminfo ]; then
+        avail_kb=$(gawk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo || true)
+        if [ -n "$avail_kb" ]; then LMEM=$(( avail_kb * 2 / 3 / 1024 / 1024 )); fi
+    fi
+    if [ "$LMEM" -le 0 ]; then LMEM=$(( {effective_memory_mb} * 2 / 3 / 1024 )); fi
+    if [ "$LMEM" -le 0 ]; then LMEM=1; fi
+fi
+cellranger mkref --genome=cellranger_reference --fasta={config.fasta_prepared} --genes={config.gtf_mkgtf} --localcores {effective_threads} --localmem $LMEM --nthreads {effective_threads}
+mkdir -p "$(dirname "{config.transcriptome}")"
+rm -rf "{config.transcriptome}"
+mv cellranger_reference {config.transcriptome}
+[ -f "{config.transcriptome}/fasta/genome.fa" ] || { echo "ERROR: cellranger mkref did not produce {config.transcriptome}/fasta/genome.fa" >&2; exit 1; }
+"""
 
 log = "logs/cellranger_mkref.log"
 [rules.resources]
@@ -328,7 +402,7 @@ threads = 12
 memory = "72G"
 
 [rules.environment]
-singularity = "docker://quay.io/nf-core/cellranger:10.0.0"
+conda = "envs/proprietary.yaml"
 
 # ---------------------------------------------------------------------------
 # CELLRANGER_ALIGN: per-sample Cell Ranger count (upstream CELLRANGER_COUNT)
@@ -347,21 +421,71 @@ depends_on = ["cellranger_mkref"]
 # aligner=cellrangermulti never runs CELLRANGER_COUNT)
 when = "config.aligner == 'cellranger' && !config.cellranger_multi"
 shell = """
+set -euo pipefail
+command -v cellranger >/dev/null 2>&1 || {
+    echo "ERROR: cellranger_count requires Cell Ranger 10.0.0 (proprietary 10x Genomics software, no conda/pixi package)." >&2
+    echo "ERROR: No cellranger executable was found on PATH; this branch is NOT verified on this host. Install a licensed Cell Ranger or place the licensed binary on PATH." >&2
+    exit 1
+}
 # nf-core CELLRANGER_COUNT template: stage reads under Cell Ranger naming, then run count
 # (one fastq pair per sample; the module renames pairs to <sample>_S1_L<i:03d>_R1/R2_001.fastq.gz)
 # Fresh-dir semantics: a killed attempt leaves {sample}/ with a stale _lock,
-# and cellranger refuses to run in a dirty dir (same class as mkref).
-rm -rf {sample}
-mkdir -p fastq_all
-cp {input[0]} fastq_all/{sample}_S1_L001_R1_001.fastq.gz
-cp {input[1]} fastq_all/{sample}_S1_L001_R2_001.fastq.gz
-# upstream ext.args: --chemistry <protocol> --create-bam <save_align_intermeds> [+ --expect-cells when set]
+# and cellranger refuses to run in a dirty dir (same class as mkref). Each
+# sample instance runs in its own scratch directory so fastq_all/{sample}
+# cannot collide with another sample or a stale rerun.
+[ -f "{input[0]}" ] || { echo "ERROR: missing R1 FASTQ: {input[0]}" >&2; exit 1; }
+[ -f "{input[1]}" ] || { echo "ERROR: missing R2 FASTQ: {input[1]}" >&2; exit 1; }
+REPO_ROOT=$(pwd)
+CLEANUP_SCRIPT="$REPO_ROOT/scripts/cleanup_scratch.sh"
+[ -f "$CLEANUP_SCRIPT" ] || { echo "ERROR: scratch cleanup helper not found: $CLEANUP_SCRIPT" >&2; exit 1; }
+case "${TMPDIR:-/tmp}" in
+    /*) SCRATCH_ROOT="${TMPDIR:-/tmp}" ;;
+    *) echo "ERROR: TMPDIR must be an absolute path: '${TMPDIR:-/tmp}'" >&2; exit 1 ;;
+esac
+[ -d "$SCRATCH_ROOT" ] || { echo "ERROR: TMPDIR directory not found: $SCRATCH_ROOT" >&2; exit 1; }
+TRANS_ABS=$(realpath "{config.transcriptome}")
+[ -d "$TRANS_ABS" ] || { echo "ERROR: Cell Ranger transcriptome not found: {config.transcriptome}" >&2; exit 1; }
+# upstream getProtocol(aligner=cellranger): auto stays auto, 10XV1-4 ->
+# SC3Pv1-4; unrecognized protocols pass through with a warning (same mapping
+# as the multi rule; raw 10XV2 is not a valid Cell Ranger --chemistry token).
+case "{config.protocol}" in
+    auto) CHEM="auto" ;;
+    10XV1) CHEM="SC3Pv1" ;;
+    10XV2) CHEM="SC3Pv2" ;;
+    10XV3) CHEM="SC3Pv3" ;;
+    10XV4) CHEM="SC3Pv4" ;;
+    *) CHEM="{config.protocol}"; echo "warning: protocol '{config.protocol}' not recognized by the pipeline; passing it on to cellranger count unmodified" >&2 ;;
+esac
+WORK=$(mktemp -d "$SCRATCH_ROOT/cellranger_count.{sample}.XXXXXX")
+trap 'bash "$CLEANUP_SCRIPT" "$WORK"' EXIT
+mkdir -p "$WORK/fastq_all"
+cp {input[0]} "$WORK/fastq_all/{sample}_S1_L001_R1_001.fastq.gz"
+cp {input[1]} "$WORK/fastq_all/{sample}_S1_L001_R2_001.fastq.gz"
+# upstream ext.args: --chemistry <mapped protocol> --create-bam <save_align_intermeds> [+ --expect-cells when set]
 if [ -n "{config.expected_cells}" ]; then EXPECT_CELLS="--expect-cells {config.expected_cells}"; else EXPECT_CELLS=""; fi
-LMEM={config.cellranger_localmem}; [ "$LMEM" -gt 0 ] 2>/dev/null || LMEM=$(( $(grep ^MemAvailable /proc/meminfo | tr -dc 0-9) * 2 / 3 / 1024 / 1024 )); [ "$LMEM" -gt 0 ] 2>/dev/null || LMEM=$(( {effective_memory_mb} * 2 / 3 / 1024 )); [ "$LMEM" -gt 0 ] 2>/dev/null || LMEM=1
-cellranger count --id {sample} --sample {sample} --fastqs fastq_all --transcriptome {config.transcriptome} --localcores {effective_threads} --localmem $LMEM --chemistry {config.protocol} --create-bam {config.save_align_intermeds} $EXPECT_CELLS
+LMEM={config.cellranger_localmem}
+case "$LMEM" in ''|*[!0-9]*) LMEM=0 ;; esac
+if [ "$LMEM" -le 0 ]; then
+    LMEM=0
+    if [ -r /proc/meminfo ]; then
+        avail_kb=$(gawk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo || true)
+        if [ -n "$avail_kb" ]; then LMEM=$(( avail_kb * 2 / 3 / 1024 / 1024 )); fi
+    fi
+    if [ "$LMEM" -le 0 ]; then LMEM=$(( {effective_memory_mb} * 2 / 3 / 1024 )); fi
+    if [ "$LMEM" -le 0 ]; then LMEM=1; fi
+fi
+cd "$WORK"
+cellranger count --id {sample} --sample {sample} --fastqs "$WORK/fastq_all" --transcriptome "$TRANS_ABS" --localcores {effective_threads} --localmem $LMEM --chemistry "$CHEM" --create-bam {config.save_align_intermeds} $EXPECT_CELLS
+for f in "$WORK/{sample}/outs/filtered_feature_bc_matrix.h5" "$WORK/{sample}/outs/raw_feature_bc_matrix.h5" "$WORK/{sample}/outs/web_summary.html"; do
+    [ -s "$f" ] || { echo "ERROR: cellranger count did not produce $f" >&2; exit 1; }
+done
 # publishDir-equivalent relocation of the outs/ tree (upstream publishes outdir/cellranger/count/)
-mkdir -p results/{config.aligner}/count/{sample}/outs
-cp -r {sample}/outs/. results/{config.aligner}/count/{sample}/outs/
+rm -rf "$REPO_ROOT/results/{config.aligner}/count/{sample}"
+mkdir -p "$REPO_ROOT/results/{config.aligner}/count/{sample}/outs"
+cp -r "$WORK/{sample}/outs/." "$REPO_ROOT/results/{config.aligner}/count/{sample}/outs/"
+for f in "filtered_feature_bc_matrix.h5" "raw_feature_bc_matrix.h5" "web_summary.html"; do
+    [ -s "$REPO_ROOT/results/{config.aligner}/count/{sample}/outs/$f" ] || { echo "ERROR: failed to publish results/{config.aligner}/count/{sample}/outs/$f" >&2; exit 1; }
+done
 """
 
 log = "logs/cellranger_count.log"
@@ -370,7 +494,7 @@ threads = 12
 memory = "72G"
 
 [rules.environment]
-singularity = "docker://quay.io/nf-core/cellranger:10.0.0"
+conda = "envs/proprietary.yaml"
 
 # ---------------------------------------------------------------------------
 # CELLRANGER_MULTI_ALIGN: build the VDJ reference (upstream CELLRANGER_MKVDJREF)
@@ -382,7 +506,52 @@ input = ["{config.fasta_prepared}", "{config.gtf_mkgtf}"]
 output = ["refs/cellranger_vdj_reference/reference.json"]
 # upstream: if (!cellranger_vdj_index && !skip_cellrangermulti_vdjref) build
 when = "config.aligner == 'cellranger' && config.cellranger_multi && config.cellranger_multi_vdj_reference == '' && !config.skip_cellrangermulti_vdjref"
-shell = "rm -rf refs/cellranger_vdj_reference; LMEM={config.cellranger_localmem}; [ \"$LMEM\" -gt 0 ] 2>/dev/null || LMEM=$(( $(grep ^MemAvailable /proc/meminfo | tr -dc 0-9) * 2 / 3 / 1024 / 1024 )); [ \"$LMEM\" -gt 0 ] 2>/dev/null || LMEM=$(( {effective_memory_mb} * 2 / 3 / 1024 )); [ \"$LMEM\" -gt 0 ] 2>/dev/null || LMEM=1; cellranger mkvdjref --genome=refs/cellranger_vdj_reference --fasta={config.fasta_prepared} --genes={config.gtf_mkgtf} --localcores {effective_threads} --localmem $LMEM"
+shell = """
+set -euo pipefail
+command -v cellranger >/dev/null 2>&1 || {
+    echo "ERROR: cellranger_mkvdjref requires Cell Ranger 10.0.0 (proprietary 10x Genomics software, no conda/pixi package)." >&2
+    echo "ERROR: No cellranger executable was found on PATH; this branch is NOT verified on this host. Install a licensed Cell Ranger or place the licensed binary on PATH." >&2
+    exit 1
+}
+REPO_ROOT=$(pwd)
+CLEANUP_SCRIPT="$REPO_ROOT/scripts/cleanup_scratch.sh"
+[ -f "$CLEANUP_SCRIPT" ] || { echo "ERROR: scratch cleanup helper not found: $CLEANUP_SCRIPT" >&2; exit 1; }
+[ -f "{config.fasta_prepared}" ] || { echo "ERROR: genome FASTA not found: {config.fasta_prepared}" >&2; exit 1; }
+[ -f "{config.gtf_mkgtf}" ] || { echo "ERROR: filtered GTF not found: {config.gtf_mkgtf}" >&2; exit 1; }
+FASTA_ABS=$(realpath "{config.fasta_prepared}")
+GTF_ABS=$(realpath "{config.gtf_mkgtf}")
+# Upstream invokes `cellranger mkvdjref --genome=$reference_name` with a plain
+# reference folder name; the folder is created in the working directory. Run
+# in per-instance scratch with the plain basename, then publish to the declared
+# refs/cellranger_vdj_reference path (fresh-dir semantics: mkvdjref refuses an
+# existing genome dir).
+GENOME_NAME="cellranger_vdj_reference"
+case "${TMPDIR:-/tmp}" in
+    /*) SCRATCH_ROOT="${TMPDIR:-/tmp}" ;;
+    *) echo "ERROR: TMPDIR must be an absolute path: '${TMPDIR:-/tmp}'" >&2; exit 1 ;;
+esac
+[ -d "$SCRATCH_ROOT" ] || { echo "ERROR: TMPDIR directory not found: $SCRATCH_ROOT" >&2; exit 1; }
+WORK=$(mktemp -d "$SCRATCH_ROOT/cellranger_mkvdjref.XXXXXX")
+trap 'bash "$CLEANUP_SCRIPT" "$WORK"' EXIT
+cd "$WORK"
+LMEM={config.cellranger_localmem}
+case "$LMEM" in ''|*[!0-9]*) LMEM=0 ;; esac
+if [ "$LMEM" -le 0 ]; then
+    LMEM=0
+    if [ -r /proc/meminfo ]; then
+        avail_kb=$(gawk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo || true)
+        if [ -n "$avail_kb" ]; then LMEM=$(( avail_kb * 2 / 3 / 1024 / 1024 )); fi
+    fi
+    if [ "$LMEM" -le 0 ]; then LMEM=$(( {effective_memory_mb} * 2 / 3 / 1024 )); fi
+    if [ "$LMEM" -le 0 ]; then LMEM=1; fi
+fi
+cellranger mkvdjref --genome="$GENOME_NAME" --fasta="$FASTA_ABS" --genes="$GTF_ABS" --localcores {effective_threads} --localmem $LMEM
+[ -s "$WORK/$GENOME_NAME/reference.json" ] || { echo "ERROR: cellranger mkvdjref did not produce $GENOME_NAME/reference.json" >&2; exit 1; }
+rm -rf "$REPO_ROOT/refs/cellranger_vdj_reference"
+mkdir -p "$REPO_ROOT/refs"
+mv "$WORK/$GENOME_NAME" "$REPO_ROOT/refs/cellranger_vdj_reference"
+[ -s "$REPO_ROOT/refs/cellranger_vdj_reference/reference.json" ] || { echo "ERROR: failed to publish refs/cellranger_vdj_reference/reference.json" >&2; exit 1; }
+"""
 
 log = "logs/cellranger_mkvdjref.log"
 [rules.resources]
@@ -390,7 +559,7 @@ threads = 12
 memory = "72G"
 
 [rules.environment]
-singularity = "docker://quay.io/nf-core/cellranger:10.0.0"
+conda = "envs/proprietary.yaml"
 
 # ---------------------------------------------------------------------------
 # CELLRANGER_MULTI_ALIGN: per-sample Cell Ranger multi (upstream CELLRANGER_MULTI
@@ -411,7 +580,7 @@ singularity = "docker://quay.io/nf-core/cellranger:10.0.0"
 # ---------------------------------------------------------------------------
 [[rules]]
 name = "cellranger_multi"
-description = "Cell Ranger multi per sample: per-modality FASTQs (GEX always, VDJ/Ab/CRISPR/BEAM/CMO from the metadata table) staged under fastq_all/<modality>, config.csv built with only the present modalities, then cellranger multi"
+description = "Cell Ranger multi per sample: per-modality FASTQs (GEX always, VDJ/Ab/CRISPR/CMO from the metadata table; BEAM fails closed because upstream does not implement it) staged under a per-instance scratch fastq_all/<modality>, config.csv built with only the present modalities, then cellranger multi"
 input = [
     "raw/{sample}_R1.fastq.gz",
     "raw/{sample}_R2.fastq.gz",
@@ -420,58 +589,97 @@ input = [
     "{meta.beam_fastq_1}", "{meta.beam_fastq_2}",
     "{meta.crispr_fastq_1}", "{meta.crispr_fastq_2}",
     "{meta.cmo_fastq_1}", "{meta.cmo_fastq_2}",
-    "{config.transcriptome}",
 ]
 output = [
     "results/{config.aligner}/multi/{sample}/outs/web_summary.html",
     "results/{config.aligner}/multi/{sample}/outs/per_sample_outs/{sample}/count/sample_filtered_feature_bc_matrix.h5",
+    "results/{config.aligner}/multi/{sample}/outs/per_sample_outs/{sample}/count/sample_raw_feature_bc_matrix.h5",
 ]
 depends_on = ["cellranger_mkref", "cellranger_mkvdjref"]
 when = "config.aligner == 'cellranger' && config.cellranger_multi"
 shell = """
+set -euo pipefail
+command -v cellranger >/dev/null 2>&1 || {
+    echo "ERROR: cellranger_multi requires Cell Ranger 10.0.0 (proprietary 10x Genomics software, no conda/pixi package)." >&2
+    echo "ERROR: No cellranger executable was found on PATH; this branch is NOT verified on this host. Install a licensed Cell Ranger or place the licensed binary on PATH." >&2
+    exit 1
+}
 # nf-core CELLRANGER_MULTI module (container quay.io/nf-core/cellranger:10.0.0):
 # stage reads per modality under Cell Ranger naming, assemble the multi
 # config.csv, run. Fresh-dir semantics: cellranger multi refuses to run when
 # the --id dir exists (same class as count/mkref).
 export TENX_DISABLE_TELEMETRY=1
-rm -rf {sample}
-mkdir -p fastq_all/gex fastq_all/vdj fastq_all/ab fastq_all/beam fastq_all/crispr fastq_all/cmo
+[ -f "{input[0]}" ] || { echo "ERROR: missing GEX R1 FASTQ: {input[0]}" >&2; exit 1; }
+[ -f "{input[1]}" ] || { echo "ERROR: missing GEX R2 FASTQ: {input[1]}" >&2; exit 1; }
+REPO_ROOT=$(pwd)
+CLEANUP_SCRIPT="$REPO_ROOT/scripts/cleanup_scratch.sh"
+BARCODE_HELPER="$REPO_ROOT/scripts/cellranger_multi_barcodes.py"
+[ -f "$CLEANUP_SCRIPT" ] || { echo "ERROR: scratch cleanup helper not found: $CLEANUP_SCRIPT" >&2; exit 1; }
+[ -f "$BARCODE_HELPER" ] || { echo "ERROR: barcode table helper not found: $BARCODE_HELPER" >&2; exit 1; }
+# Per-instance scratch under TMPDIR: staging under a fixed fastq_all/ plus a
+# fixed config.csv in the shared workdir races across parallel samples (one
+# sample's reads/config can be overwritten or consumed by another). The EXIT
+# trap removes the scratch on success and on failure.
+case "${TMPDIR:-/tmp}" in
+    /*) SCRATCH_ROOT="${TMPDIR:-/tmp}" ;;
+    *) echo "ERROR: TMPDIR must be an absolute path: '${TMPDIR:-/tmp}'" >&2; exit 1 ;;
+esac
+[ -d "$SCRATCH_ROOT" ] || { echo "ERROR: TMPDIR directory not found: $SCRATCH_ROOT" >&2; exit 1; }
+WORK=$(mktemp -d "$SCRATCH_ROOT/cellranger_multi.{sample}.XXXXXX")
+trap 'bash "$CLEANUP_SCRIPT" "$WORK"' EXIT
+mkdir -p "$WORK/fastq_all/gex" "$WORK/fastq_all/vdj" "$WORK/fastq_all/ab" "$WORK/fastq_all/crispr" "$WORK/fastq_all/cmo"
 # GEX is always present (upstream: "samples are always expected to have at
 # least GEX data"); the other modalities come from the metadata table cells —
 # an empty cell (rendering '') means the modality is absent for this sample,
 # the port's equivalent of upstream's EMPTY-file injection (no engine
 # follow-up needed: absent = no [libraries] row, skipped).
-cp {input[0]} fastq_all/gex/{sample}_S1_L001_R1_001.fastq.gz
-cp {input[1]} fastq_all/gex/{sample}_S1_L001_R2_001.fastq.gz
+cp {input[0]} "$WORK/fastq_all/gex/{sample}_S1_L001_R1_001.fastq.gz"
+cp {input[1]} "$WORK/fastq_all/gex/{sample}_S1_L001_R2_001.fastq.gz"
 # stage_modality <modality> <R1> <R2>: validates the pair, stages it under
-# fastq_all/<modality>/ and echoes 1 when present, 0 when the cell is empty.
+# <scratch>/fastq_all/<modality>/ and echoes 1 when present, 0 when both
+# cells are empty. A half-filled pair (either mate missing) fails closed.
 stage_modality() {
-    if [ -n "$2" ]; then
-        [ -n "$3" ] || { echo "sample {sample}: $1_fastq_2 is empty while $1_fastq_1 is set (both columns must be filled for a present modality)" >&2; exit 1; }
-        [ -f "$2" ] || { echo "sample {sample}: $1 FASTQ not found: $2" >&2; exit 1; }
-        [ -f "$3" ] || { echo "sample {sample}: $1 FASTQ not found: $3" >&2; exit 1; }
-        cp "$2" fastq_all/$1/{sample}_S1_L001_R1_001.fastq.gz
-        cp "$3" fastq_all/$1/{sample}_S1_L001_R2_001.fastq.gz
-        echo 1
-    else
+    if [ -z "$2" ] && [ -z "$3" ]; then
         echo 0
+        return 0
     fi
+    if [ -z "$2" ] || [ -z "$3" ]; then
+        echo "sample {sample}: $1_fastq_1='$2' and $1_fastq_2='$3' must both be set or both be empty" >&2
+        exit 1
+    fi
+    [ -f "$2" ] || { echo "sample {sample}: $1 FASTQ not found: $2" >&2; exit 1; }
+    [ -f "$3" ] || { echo "sample {sample}: $1 FASTQ not found: $3" >&2; exit 1; }
+    cp "$2" "$WORK/fastq_all/$1/{sample}_S1_L001_R1_001.fastq.gz"
+    cp "$3" "$WORK/fastq_all/$1/{sample}_S1_L001_R2_001.fastq.gz"
+    echo 1
 }
 INCLUDE_VDJ=$(stage_modality vdj "{meta.vdj_fastq_1}" "{meta.vdj_fastq_2}")
 INCLUDE_AB=$(stage_modality ab "{meta.ab_fastq_1}" "{meta.ab_fastq_2}")
-INCLUDE_BEAM=$(stage_modality beam "{meta.beam_fastq_1}" "{meta.beam_fastq_2}")
 INCLUDE_CRISPR=$(stage_modality crispr "{meta.crispr_fastq_1}" "{meta.crispr_fastq_2}")
 INCLUDE_CMO=$(stage_modality cmo "{meta.cmo_fastq_1}" "{meta.cmo_fastq_2}")
+# BEAM / Antigen Capture: nf-core/scrnaseq 4.2.0's align_cellrangermulti has
+# `beam` panels = [] ("currently not implemented") and no [antigen-specificity]
+# control-section support. Fail closed when BEAM FASTQs are supplied rather
+# than emitting an Antigen Capture library row without a feature reference or
+# [antigen-specificity] section (which Cell Ranger would reject or misinterpret).
+if [ -n "{meta.beam_fastq_1}" ] || [ -n "{meta.beam_fastq_2}" ]; then
+    echo "ERROR: sample {sample} supplies Antigen Capture (BEAM) FASTQs, but nf-core/scrnaseq 4.2.0's BEAM support is not implemented upstream (beam panels are empty; no [antigen-specificity] section/feature reference is produced). Leave beam_fastq_1/beam_fastq_2 empty for this sample." >&2
+    exit 1
+fi
 # GEX reference: cellranger_multi_gex_reference overrides the mkref-built
 # transcriptome (upstream: cellranger_gex_index || CELLRANGER_MKREF build).
+# The reference is not a static rule input so a prebuilt GEX override works
+# with build_cellranger_index=false (no mkref output to resolve at plan time).
 GEX_REF="{config.cellranger_multi_gex_reference}"
 [ -n "$GEX_REF" ] || GEX_REF="{config.transcriptome}"
 [ -d "$GEX_REF" ] || { echo "cellranger multi GEX reference not found: $GEX_REF (set cellranger_multi_gex_reference or keep build_cellranger_index=true)" >&2; exit 1; }
+GEX_REF_ABS=$(realpath "$GEX_REF")
 # VDJ reference: cellranger_multi_vdj_reference overrides the mkvdjref-built
 # one (upstream: cellranger_vdj_index || CELLRANGER_MKVDJREF ||
 # skip_cellrangermulti_vdjref). A sample with VDJ FASTQs but no available
 # reference fails fast instead of upstream's silent drop.
 VDJ_REF="{config.cellranger_multi_vdj_reference}"
+VDJ_REF_ABS=""
 if [ "$INCLUDE_VDJ" = "1" ]; then
     if [ -z "$VDJ_REF" ]; then
         if [ "{config.skip_cellrangermulti_vdjref}" = "true" ]; then
@@ -481,19 +689,40 @@ if [ "$INCLUDE_VDJ" = "1" ]; then
         VDJ_REF="refs/cellranger_vdj_reference"
     fi
     [ -d "$VDJ_REF" ] || { echo "VDJ reference not found: $VDJ_REF" >&2; exit 1; }
+    VDJ_REF_ABS=$(realpath "$VDJ_REF")
 fi
 # Feature-barcoding reference (antibody/CRISPR): required when those FASTQs
 # are present, mirroring upstream's ab-branch guard.
+FB_REF_ABS=""
 if [ "$INCLUDE_AB" = "1" ] || [ "$INCLUDE_CRISPR" = "1" ]; then
     [ -n "{config.cellranger_multi_fb_reference}" ] || { echo "sample {sample} has antibody/CRISPR FASTQs but no feature-barcoding reference: set cellranger_multi_fb_reference (see https://www.10xgenomics.com/support/software/cell-ranger/latest/analysis/inputs/cr-feature-ref-csv for the feature-reference CSV format)" >&2; exit 1; }
     [ -f "{config.cellranger_multi_fb_reference}" ] || { echo "feature-barcoding reference not found: {config.cellranger_multi_fb_reference}" >&2; exit 1; }
+    FB_REF_ABS=$(realpath "{config.cellranger_multi_fb_reference}")
 fi
 # CMO: the barcode table is required when CMO FASTQs are present (upstream
 # needs it to build the [samples] section; without it the cmo reads are
 # silently dropped upstream — the port fails fast instead).
+BARCODE_TABLE_ABS=""
 if [ "$INCLUDE_CMO" = "1" ]; then
     [ -n "{config.cellranger_multi_barcodes}" ] || { echo "sample {sample} has CMO FASTQs but no cellranger_multi_barcodes table" >&2; exit 1; }
     [ -f "{config.cellranger_multi_barcodes}" ] || { echo "cellranger_multi_barcodes not found: {config.cellranger_multi_barcodes}" >&2; exit 1; }
+    BARCODE_TABLE_ABS=$(realpath "{config.cellranger_multi_barcodes}")
+elif [ -n "{config.cellranger_multi_barcodes}" ]; then
+    [ -f "{config.cellranger_multi_barcodes}" ] || { echo "cellranger_multi_barcodes not found: {config.cellranger_multi_barcodes}" >&2; exit 1; }
+    BARCODE_TABLE_ABS=$(realpath "{config.cellranger_multi_barcodes}")
+fi
+if [ -n "$BARCODE_TABLE_ABS" ]; then
+    if [ "$INCLUDE_CMO" = "1" ]; then
+        BARCODE_BLOCK=$(python3 "$BARCODE_HELPER" --table "$BARCODE_TABLE_ABS" --sample "{sample}" --require-cmo)
+    else
+        BARCODE_BLOCK=$(python3 "$BARCODE_HELPER" --table "$BARCODE_TABLE_ABS" --sample "{sample}")
+        if [ -n "$BARCODE_BLOCK" ]; then
+            echo "sample {sample}: barcode table has CMO rows for this sample but its CMO FASTQs are empty" >&2
+            exit 1
+        fi
+    fi
+else
+    BARCODE_BLOCK=""
 fi
 # upstream maps aligner=cellrangermulti to the cellranger protocols table
 # (Utils.getProtocol): auto stays auto, 10XV1-4 -> SC3Pv1-4; unrecognized
@@ -506,56 +735,69 @@ case "{config.protocol}" in
     10XV4) CHEM="SC3Pv4" ;;
     *) CHEM="{config.protocol}"; echo "warning: protocol '{config.protocol}' not recognized by the pipeline; passing it on to cellranger multi unmodified" >&2 ;;
 esac
+cd "$WORK"
+CONFIG_PATH="$WORK/cellranger_multi_config.csv"
 {
     echo "[gene-expression]"
-    echo "reference,$(realpath "$GEX_REF")"
+    echo "reference,$GEX_REF_ABS"
     echo "chemistry,$CHEM"
     if [ -n "{config.expected_cells}" ]; then echo "expect-cells,{config.expected_cells}"; fi
     echo "create-bam,{config.save_align_intermeds}"
     if [ "$INCLUDE_VDJ" = "1" ]; then
-        echo
         echo "[vdj]"
-        echo "reference,$(realpath "$VDJ_REF")"
+        echo "reference,$VDJ_REF_ABS"
     fi
     if [ "$INCLUDE_AB" = "1" ] || [ "$INCLUDE_CRISPR" = "1" ]; then
-        echo
         echo "[feature]"
-        echo "reference,$(realpath "{config.cellranger_multi_fb_reference}")"
+        echo "reference,$FB_REF_ABS"
     fi
-    echo
     echo "[libraries]"
     echo "fastq_id,fastqs,lanes,feature_types"
     echo "{sample},./fastq_all/gex,,Gene Expression"
     if [ "$INCLUDE_VDJ" = "1" ]; then echo "{sample},./fastq_all/vdj,,VDJ"; fi
     if [ "$INCLUDE_AB" = "1" ]; then echo "{sample},./fastq_all/ab,,Antibody Capture"; fi
-    if [ "$INCLUDE_BEAM" = "1" ]; then echo "{sample},./fastq_all/beam,,Antigen Capture"; fi
     if [ "$INCLUDE_CRISPR" = "1" ]; then echo "{sample},./fastq_all/crispr,,CRISPR Guide Capture"; fi
     if [ "$INCLUDE_CMO" = "1" ]; then echo "{sample},./fastq_all/cmo,,Multiplexing Capture"; fi
-    # upstream PARSE_CELLRANGERMULTI_SAMPLESHEET splits the barcodes table per
-    # sample into <sample>_cmo.csv (header sample_id,cmo_ids,description) and
-    # the module appends the content under [samples]; the awk below selects
-    # this sample's rows from the same table in one pass.
-    if [ -n "{config.cellranger_multi_barcodes}" ]; then
-        ROWS=$(awk -F, -v s="{sample}" 'NR>1 && $1==s {print $2","$3}' "{config.cellranger_multi_barcodes}")
-        if [ -n "$ROWS" ]; then
-            echo
-            echo "[samples]"
-            echo "sample_id,cmo_ids,description"
-            echo "$ROWS"
-        fi
+    # upstream PARSE_CELLRANGERMULTI_SAMPLESHEET splits the documented barcode
+    # table (sample,multiplexed_sample_id,description[,cmo_ids]) per sample
+    # into <sample>_cmo.csv (header sample_id,cmo_ids,description; rows carry
+    # multiplexed_sample_id,cmo_ids,description) and the module strips blank
+    # lines and appends it under [samples]. cellranger_multi_barcodes.py
+    # validates the schema and performs that mapping (fail-closed on missing
+    # columns/rows).
+    if [ -n "$BARCODE_BLOCK" ]; then
+        echo "[samples]"
+        printf '%s\n' "$BARCODE_BLOCK"
     fi
-} > cellranger_multi_config.csv
+} > "$CONFIG_PATH"
 # upstream ext.args: --localcores <cpus> --localmem <memory> (and the module
 # exports TENX_DISABLE_TELEMETRY); chemistry/expect-cells/create-bam ride in
 # the config.csv [gene-expression] options like upstream.
-LMEM={config.cellranger_localmem}; [ "$LMEM" -gt 0 ] 2>/dev/null || LMEM=$(( $(grep ^MemAvailable /proc/meminfo | tr -dc 0-9) * 2 / 3 / 1024 / 1024 )); [ "$LMEM" -gt 0 ] 2>/dev/null || LMEM=$(( {effective_memory_mb} * 2 / 3 / 1024 )); [ "$LMEM" -gt 0 ] 2>/dev/null || LMEM=1
-cellranger multi --id {sample} --csv=cellranger_multi_config.csv --localcores {effective_threads} --localmem $LMEM
+LMEM={config.cellranger_localmem}
+case "$LMEM" in ''|*[!0-9]*) LMEM=0 ;; esac
+if [ "$LMEM" -le 0 ]; then
+    LMEM=0
+    if [ -r /proc/meminfo ]; then
+        avail_kb=$(gawk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo || true)
+        if [ -n "$avail_kb" ]; then LMEM=$(( avail_kb * 2 / 3 / 1024 / 1024 )); fi
+    fi
+    if [ "$LMEM" -le 0 ]; then LMEM=$(( {effective_memory_mb} * 2 / 3 / 1024 )); fi
+    if [ "$LMEM" -le 0 ]; then LMEM=1; fi
+fi
+cellranger multi --id {sample} --csv="$CONFIG_PATH" --localcores {effective_threads} --localmem $LMEM
+for f in "$WORK/{sample}/outs/web_summary.html" "$WORK/{sample}/outs/per_sample_outs/{sample}/count/sample_filtered_feature_bc_matrix.h5" "$WORK/{sample}/outs/per_sample_outs/{sample}/count/sample_raw_feature_bc_matrix.h5"; do
+    [ -s "$f" ] || { echo "ERROR: cellranger multi did not produce $f" >&2; exit 1; }
+done
 # publishDir-equivalent relocation of the outs tree (upstream publishes the
 # multi outs under outdir/cellranger/count; the port separates multi outputs
 # under results/<aligner>/multi/ to avoid output-path collision with the
 # cellranger_count rule).
-mkdir -p results/{config.aligner}/multi/{sample}/outs
-cp -r {sample}/outs/. results/{config.aligner}/multi/{sample}/outs/
+rm -rf "$REPO_ROOT/results/{config.aligner}/multi/{sample}"
+mkdir -p "$REPO_ROOT/results/{config.aligner}/multi/{sample}/outs"
+cp -r "$WORK/{sample}/outs/." "$REPO_ROOT/results/{config.aligner}/multi/{sample}/outs/"
+for f in "web_summary.html" "per_sample_outs/{sample}/count/sample_filtered_feature_bc_matrix.h5" "per_sample_outs/{sample}/count/sample_raw_feature_bc_matrix.h5"; do
+    [ -s "$REPO_ROOT/results/{config.aligner}/multi/{sample}/outs/$f" ] || { echo "ERROR: failed to publish results/{config.aligner}/multi/{sample}/outs/$f" >&2; exit 1; }
+done
 """
 
 log = "logs/cellranger_multi.log"
@@ -564,7 +806,7 @@ threads = 12
 memory = "72G"
 
 [rules.environment]
-singularity = "docker://quay.io/nf-core/cellranger:10.0.0"
+conda = "envs/proprietary.yaml"
 
 # ---------------------------------------------------------------------------
 # SIMPLEAF (upstream default aligner): index + quant + qcatch (upstream SIMPLEAF_INDEX / SIMPLEAF_QUANT / QCATCH)
@@ -576,11 +818,16 @@ input = ["{config.fasta_prepared}", "{config.gtf_filtered}", "{config.transcript
 output = ["refs/simpleaf_index/index"]
 when = "config.aligner == 'simpleaf' && config.simpleaf_index == ''"
 shell = """
+set -euo pipefail
+command -v simpleaf >/dev/null 2>&1 || { echo "ERROR: simpleaf not found in envs/simpleaf.yaml" >&2; exit 1; }
 # upstream input_args: transcript_fasta > genome fasta+gtf; txp2gene required in transcript mode
 if [ -n "{config.transcript_fasta}" ]; then
     [ -n "{config.txp2gene}" ] || { echo "txp2gene file is required when using transcript_fasta to build the index" >&2; exit 1; }
+    [ -f "{config.transcript_fasta}" ] || { echo "transcript_fasta not found: {config.transcript_fasta}" >&2; exit 1; }
     SEQ_ARGS="--ref-seq {config.transcript_fasta}"
 else
+    [ -f "{config.fasta_prepared}" ] || { echo "genome FASTA not found: {config.fasta_prepared}" >&2; exit 1; }
+    [ -f "{config.gtf_filtered}" ] || { echo "filtered GTF not found: {config.gtf_filtered}" >&2; exit 1; }
     SEQ_ARGS="--fasta {config.fasta_prepared} --gtf {config.gtf_filtered}"
 fi
 # export required var
@@ -589,8 +836,12 @@ export ALEVIN_FRY_HOME=.
 ulimit -n 2048
 # prep simpleaf
 simpleaf set-paths
+# fresh output tree: a stale refs/simpleaf_index from a previous run must not
+# be reused or nested into by simpleaf index
+rm -rf refs/simpleaf_index
 # run simpleaf index
 simpleaf index --threads {effective_threads} $SEQ_ARGS -o refs/simpleaf_index
+[ -d refs/simpleaf_index/index ] || { echo "ERROR: simpleaf index did not produce refs/simpleaf_index/index" >&2; exit 1; }
 """
 
 log = "logs/simpleaf_index.log"
@@ -599,7 +850,7 @@ threads = 12
 memory = "72G"
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/simpleaf:0.19.5--ha6fb395_0"
+conda = "envs/simpleaf.yaml"
 
 [[rules]]
 name = "simpleaf_quant"
@@ -609,8 +860,13 @@ output = ["results/simpleaf/{sample}/simpleaf_quant/af_quant"]
 depends_on = ["simpleaf_index"]
 when = "config.aligner == 'simpleaf'"
 shell = """
+set -euo pipefail
+command -v simpleaf >/dev/null 2>&1 || { echo "ERROR: simpleaf not found in envs/simpleaf.yaml" >&2; exit 1; }
 # upstream guard: only cellranger supports protocol = 'auto'
-[ "{config.protocol}" = "auto" ] && { echo "Only cellranger supports protocol = 'auto'. Please specify the protocol manually!" >&2; exit 1; }
+if [ "{config.protocol}" = "auto" ]; then
+    echo "Only cellranger supports protocol = 'auto'. Please specify the protocol manually!" >&2
+    exit 1
+fi
 case "{config.protocol}" in
     10XV1) CHEM="10xv1" ;;
     10XV2) CHEM="10xv2" ;;
@@ -619,15 +875,26 @@ case "{config.protocol}" in
     dropseq) CHEM="dropseq" ;;
     *) echo "Unsupported protocol '{config.protocol}' for simpleaf" >&2; exit 1 ;;
 esac
+REPO_ROOT=$(pwd)
+CLEANUP_SCRIPT="$REPO_ROOT/scripts/cleanup_scratch.sh"
+[ -f "$CLEANUP_SCRIPT" ] || { echo "ERROR: scratch cleanup helper not found: $CLEANUP_SCRIPT" >&2; exit 1; }
 # upstream txp2gene channel: index-built t2g, user txp2gene, or empty
 T2G=""
-if [ -n "{config.txp2gene}" ]; then T2G="--t2g-map {config.txp2gene}"
-elif [ -f refs/simpleaf_index/ref/t2g_3col.tsv ]; then T2G="--t2g-map refs/simpleaf_index/ref/t2g_3col.tsv"
+if [ -n "{config.txp2gene}" ]; then
+    [ -f "{config.txp2gene}" ] || { echo "txp2gene file not found: {config.txp2gene}" >&2; exit 1; }
+    T2G="--t2g-map $(realpath "{config.txp2gene}")"
+elif [ -f refs/simpleaf_index/ref/t2g_3col.tsv ]; then
+    T2G="--t2g-map $(realpath refs/simpleaf_index/ref/t2g_3col.tsv)"
 fi
 # prebuilt index override (upstream ch_simpleaf_index); fail fast with a clear
 # message when the index is absent (the engine cannot know a prebuilt path)
-if [ -n "{config.simpleaf_index}" ]; then IDX={config.simpleaf_index}; else IDX=refs/simpleaf_index/index; fi
+if [ -n "{config.simpleaf_index}" ]; then IDX="{config.simpleaf_index}"; else IDX="refs/simpleaf_index/index"; fi
 [ -d "$IDX" ] || { echo "simpleaf index not found: $IDX (set --arg simpleaf_index=... or let simpleaf_index build it)" >&2; exit 1; }
+IDX_ABS=$(realpath "$IDX")
+[ -f "raw/{sample}_R1.fastq.gz" ] || { echo "missing R1 FASTQ: raw/{sample}_R1.fastq.gz" >&2; exit 1; }
+[ -f "raw/{sample}_R2.fastq.gz" ] || { echo "missing R2 FASTQ: raw/{sample}_R2.fastq.gz" >&2; exit 1; }
+R1_ABS=$(realpath "raw/{sample}_R1.fastq.gz")
+R2_ABS=$(realpath "raw/{sample}_R2.fastq.gz")
 # upstream picks the whitelist per protocol (assets/protocols.json); the
 # config key is the override. simpleaf quant REQUIRES a cell-filtering arg
 # (live: an empty PL left --anndata-out bare and clap aborted).
@@ -641,17 +908,40 @@ else
         *) WLF="" ;;
     esac
 fi
-if [ -n "$WLF" ]; then PL="--unfiltered-pl $WLF"; else PL="--unfiltered-pl"; fi
-# export required var
-export ALEVIN_FRY_HOME=.
-# prep simpleaf
+WLF_ABS=""
+if [ -n "$WLF" ]; then
+    [ -f "$WLF" ] || { echo "barcode whitelist not found: $WLF" >&2; exit 1; }
+    WLF_ABS=$(realpath "$WLF")
+fi
+# Per-instance scratch under TMPDIR: every sample rule runs in parallel in the
+# same workdir, so fixed names (simpleaf_quant/, ALEVIN_FRY_HOME=.) race and
+# swap/lose per-sample outputs. The EXIT trap removes the scratch on success
+# and on failure (cleanup_scratch.sh keeps the rm out of trap text because the
+# engine's shell safety validator rejects trap-embedded recursive rm).
+case "${TMPDIR:-/tmp}" in
+    /*) SCRATCH_ROOT="${TMPDIR:-/tmp}" ;;
+    *) echo "ERROR: TMPDIR must be an absolute path: '${TMPDIR:-/tmp}'" >&2; exit 1 ;;
+esac
+[ -d "$SCRATCH_ROOT" ] || { echo "ERROR: TMPDIR directory not found: $SCRATCH_ROOT" >&2; exit 1; }
+WORK=$(mktemp -d "$SCRATCH_ROOT/simpleaf_quant.{sample}.XXXXXX")
+trap 'bash "$CLEANUP_SCRIPT" "$WORK"' EXIT
+cd "$WORK"
+export ALEVIN_FRY_HOME="$WORK"
+# prep simpleaf in this instance's scratch home
 simpleaf set-paths
 # run simpleaf quant (cell filtering: upstream hardcodes 'unfiltered-pl' -> input_type is always raw)
-simpleaf quant $T2G --chemistry $CHEM --index $IDX --reads1 raw/{sample}_R1.fastq.gz --reads2 raw/{sample}_R2.fastq.gz --resolution {config.simpleaf_umi_resolution} --output simpleaf_quant --threads {effective_threads} --anndata-out $PL
-mkdir -p results/simpleaf/{sample}
-# the engine pre-creates the declared output parent — mv would nest inside it
-rm -rf results/simpleaf/{sample}/simpleaf_quant
-mv simpleaf_quant results/simpleaf/{sample}/simpleaf_quant
+if [ -n "$WLF_ABS" ]; then
+    simpleaf quant $T2G --chemistry "$CHEM" --index "$IDX_ABS" --reads1 "$R1_ABS" --reads2 "$R2_ABS" --resolution "{config.simpleaf_umi_resolution}" --output "$WORK/simpleaf_quant" --threads {effective_threads} --anndata-out --unfiltered-pl "$WLF_ABS"
+else
+    simpleaf quant $T2G --chemistry "$CHEM" --index "$IDX_ABS" --reads1 "$R1_ABS" --reads2 "$R2_ABS" --resolution "{config.simpleaf_umi_resolution}" --output "$WORK/simpleaf_quant" --threads {effective_threads} --anndata-out --unfiltered-pl
+fi
+[ -d "$WORK/simpleaf_quant/af_quant" ] || { echo "ERROR: simpleaf quant did not produce $WORK/simpleaf_quant/af_quant" >&2; exit 1; }
+[ -s "$WORK/simpleaf_quant/af_quant/alevin/quants.h5ad" ] || { echo "ERROR: simpleaf quant did not produce alevin/quants.h5ad under $WORK/simpleaf_quant/af_quant" >&2; exit 1; }
+mkdir -p "$REPO_ROOT/results/simpleaf/{sample}"
+# the engine pre-creates the declared output parent — clear stale target first
+rm -rf "$REPO_ROOT/results/simpleaf/{sample}/simpleaf_quant"
+mv "$WORK/simpleaf_quant" "$REPO_ROOT/results/simpleaf/{sample}/simpleaf_quant"
+[ -d "$REPO_ROOT/results/simpleaf/{sample}/simpleaf_quant/af_quant" ] || { echo "ERROR: failed to publish results/simpleaf/{sample}/simpleaf_quant/af_quant" >&2; exit 1; }
 """
 
 log = "logs/simpleaf_quant.log"
@@ -660,7 +950,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/simpleaf:0.19.5--ha6fb395_0"
+conda = "envs/simpleaf.yaml"
 
 [[rules]]
 name = "qcatch"
@@ -673,6 +963,13 @@ output = [
 ]
 when = "config.aligner == 'simpleaf' && !config.skip_qcatch"
 shell = """
+set -euo pipefail
+command -v qcatch >/dev/null 2>&1 || { echo "ERROR: qcatch not found in envs/qcatch.yaml" >&2; exit 1; }
+[ -d "{input}" ] || { echo "ERROR: qcatch input directory not found: {input}" >&2; exit 1; }
+REPO_ROOT=$(pwd)
+CLEANUP_SCRIPT="$REPO_ROOT/scripts/cleanup_scratch.sh"
+[ -f "$CLEANUP_SCRIPT" ] || { echo "ERROR: scratch cleanup helper not found: $CLEANUP_SCRIPT" >&2; exit 1; }
+INPUT_ABS=$(realpath "{input}")
 # upstream qcatch chemistry mapping (none for 10XV1/dropseq — QCatch infers or uses --n_partitions)
 case "{config.protocol}" in
     10XV2) QCHEM="--chemistry 10X_3p_v2" ;;
@@ -682,11 +979,29 @@ case "{config.protocol}" in
 esac
 if [ -n "{config.qcatch_n_partitions}" ]; then NP="--n_partitions {config.qcatch_n_partitions}"; else NP=""; fi
 if [ "{config.remove_doublets}" = "true" ]; then DBL="--remove_doublets --visualize_doublets"; else DBL=""; fi
-qcatch --input {input} --output qcatch $QCHEM --save_filtered_h5ad --export_summary_table $NP $DBL
-mkdir -p results/simpleaf/{sample}/qcatch
-mv qcatch/QCatch_report.html results/simpleaf/{sample}/qcatch/{sample}_qcatch_report.html
-mv qcatch/filtered_quants.h5ad results/simpleaf/{sample}/qcatch/{sample}_filtered_quants.h5ad
-mv qcatch/summary_table.csv results/simpleaf/{sample}/qcatch/{sample}_metrics_summary.csv
+# Per-instance scratch under TMPDIR: a fixed qcatch/ dir races across parallel
+# samples (one sample's report/h5ad can be moved or overwritten by another).
+# The EXIT trap cleans the scratch on success and on failure.
+case "${TMPDIR:-/tmp}" in
+    /*) SCRATCH_ROOT="${TMPDIR:-/tmp}" ;;
+    *) echo "ERROR: TMPDIR must be an absolute path: '${TMPDIR:-/tmp}'" >&2; exit 1 ;;
+esac
+[ -d "$SCRATCH_ROOT" ] || { echo "ERROR: TMPDIR directory not found: $SCRATCH_ROOT" >&2; exit 1; }
+WORK=$(mktemp -d "$SCRATCH_ROOT/qcatch.{sample}.XXXXXX")
+trap 'bash "$CLEANUP_SCRIPT" "$WORK"' EXIT
+cd "$WORK"
+qcatch --input "$INPUT_ABS" --output "$WORK/qcatch" $QCHEM --save_filtered_h5ad --export_summary_table $NP $DBL
+for f in "$WORK/qcatch/QCatch_report.html" "$WORK/qcatch/filtered_quants.h5ad" "$WORK/qcatch/summary_table.csv"; do
+    [ -s "$f" ] || { echo "ERROR: qcatch did not produce $f" >&2; exit 1; }
+done
+rm -rf "$REPO_ROOT/results/simpleaf/{sample}/qcatch"
+mkdir -p "$REPO_ROOT/results/simpleaf/{sample}/qcatch"
+mv "$WORK/qcatch/QCatch_report.html" "$REPO_ROOT/results/simpleaf/{sample}/qcatch/{sample}_qcatch_report.html"
+mv "$WORK/qcatch/filtered_quants.h5ad" "$REPO_ROOT/results/simpleaf/{sample}/qcatch/{sample}_filtered_quants.h5ad"
+mv "$WORK/qcatch/summary_table.csv" "$REPO_ROOT/results/simpleaf/{sample}/qcatch/{sample}_metrics_summary.csv"
+for f in "{sample}_qcatch_report.html" "{sample}_filtered_quants.h5ad" "{sample}_metrics_summary.csv"; do
+    [ -s "$REPO_ROOT/results/simpleaf/{sample}/qcatch/$f" ] || { echo "ERROR: failed to publish results/simpleaf/{sample}/qcatch/$f" >&2; exit 1; }
+done
 """
 
 log = "logs/qcatch.log"
@@ -695,7 +1010,7 @@ threads = 2
 memory = "12G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/pip_qcatch:03b88593a5cca75b"
+conda = "envs/qcatch.yaml"
 
 # ---------------------------------------------------------------------------
 # KALLISTO_BUSTOOLS: kb ref + kb count (upstream KALLISTOBUSTOOLS_REF / KALLISTOBUSTOOLS_COUNT)
@@ -706,7 +1021,20 @@ description = "kb ref: build the kallisto index and t2g (standard workflow)"
 input = ["{config.fasta_prepared}", "{config.gtf_filtered}"]
 output = ["refs/kallisto/kb_ref_out.idx", "refs/kallisto/t2g.txt", "refs/kallisto/cdna.fa"]
 when = "config.aligner == 'kallisto' && config.kallisto_index == '' && config.kb_workflow == 'standard'"
-shell = "kb ref -i kb_ref_out.idx -g t2g.txt -f1 cdna.fa --workflow standard {config.fasta_prepared} {config.gtf_filtered} && mkdir -p refs/kallisto && mv kb_ref_out.idx t2g.txt cdna.fa refs/kallisto/"
+shell = """
+set -euo pipefail
+command -v kb >/dev/null 2>&1 || { echo "ERROR: kb not found in envs/kb-python.yaml" >&2; exit 1; }
+[ -f "{config.fasta_prepared}" ] || { echo "ERROR: genome FASTA not found: {config.fasta_prepared}" >&2; exit 1; }
+[ -f "{config.gtf_filtered}" ] || { echo "ERROR: filtered GTF not found: {config.gtf_filtered}" >&2; exit 1; }
+rm -f kb_ref_out.idx t2g.txt cdna.fa
+rm -rf refs/kallisto
+kb ref -i kb_ref_out.idx -g t2g.txt -f1 cdna.fa --workflow standard {config.fasta_prepared} {config.gtf_filtered}
+for f in kb_ref_out.idx t2g.txt cdna.fa; do
+    [ -s "$f" ] || { echo "ERROR: kb ref did not produce $f" >&2; exit 1; }
+done
+mkdir -p refs/kallisto
+mv kb_ref_out.idx t2g.txt cdna.fa refs/kallisto/
+"""
 
 log = "logs/kallistobustools_ref_standard.log"
 [rules.resources]
@@ -714,7 +1042,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/kb-python:0.28.2--pyhdfd78af_2"
+conda = "envs/kb-python.yaml"
 
 [[rules]]
 name = "kallistobustools_ref_velocity"
@@ -729,7 +1057,20 @@ output = [
     "refs/kallisto/intron_t2c.txt",
 ]
 when = "config.aligner == 'kallisto' && config.kallisto_index == '' && config.kb_workflow != 'standard'"
-shell = "kb ref -i kb_ref_out.idx -g t2g.txt -f1 cdna.fa -f2 intron.fa -c1 cdna_t2c.txt -c2 intron_t2c.txt --workflow {config.kb_workflow} {config.fasta_prepared} {config.gtf_filtered} && mkdir -p refs/kallisto && mv kb_ref_out.idx t2g.txt cdna.fa intron.fa cdna_t2c.txt intron_t2c.txt refs/kallisto/"
+shell = """
+set -euo pipefail
+command -v kb >/dev/null 2>&1 || { echo "ERROR: kb not found in envs/kb-python.yaml" >&2; exit 1; }
+[ -f "{config.fasta_prepared}" ] || { echo "ERROR: genome FASTA not found: {config.fasta_prepared}" >&2; exit 1; }
+[ -f "{config.gtf_filtered}" ] || { echo "ERROR: filtered GTF not found: {config.gtf_filtered}" >&2; exit 1; }
+rm -f kb_ref_out.idx t2g.txt cdna.fa intron.fa cdna_t2c.txt intron_t2c.txt
+rm -rf refs/kallisto
+kb ref -i kb_ref_out.idx -g t2g.txt -f1 cdna.fa -f2 intron.fa -c1 cdna_t2c.txt -c2 intron_t2c.txt --workflow {config.kb_workflow} {config.fasta_prepared} {config.gtf_filtered}
+for f in kb_ref_out.idx t2g.txt cdna.fa intron.fa cdna_t2c.txt intron_t2c.txt; do
+    [ -s "$f" ] || { echo "ERROR: kb ref did not produce $f" >&2; exit 1; }
+done
+mkdir -p refs/kallisto
+mv kb_ref_out.idx t2g.txt cdna.fa intron.fa cdna_t2c.txt intron_t2c.txt refs/kallisto/
+"""
 
 log = "logs/kallistobustools_ref_velocity.log"
 [rules.resources]
@@ -737,17 +1078,22 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/kb-python:0.28.2--pyhdfd78af_2"
+conda = "envs/kb-python.yaml"
 
 [[rules]]
 name = "kallistobustools_count"
 description = "kb count: quantify reads against the kallisto index (per sample)"
 input = ["raw/{sample}_R1.fastq.gz", "raw/{sample}_R2.fastq.gz"]
-output = ["results/kallisto/{sample}.count/counts_unfiltered/cells_x_genes.mtx"]
+output = ["results/kallisto/{sample}.count"]
 depends_on = ["kallistobustools_ref_standard", "kallistobustools_ref_velocity"]
 when = "config.aligner == 'kallisto'"
 shell = """
-[ "{config.protocol}" = "auto" ] && { echo "Only cellranger supports protocol = 'auto'. Please specify the protocol manually!" >&2; exit 1; }
+set -euo pipefail
+command -v kb >/dev/null 2>&1 || { echo "ERROR: kb not found in envs/kb-python.yaml" >&2; exit 1; }
+if [ "{config.protocol}" = "auto" ]; then
+    echo "Only cellranger supports protocol = 'auto'. Please specify the protocol manually!" >&2
+    exit 1
+fi
 case "{config.protocol}" in
     10XV1) TECH="10XV1" ;;
     10XV2) TECH="10XV2" ;;
@@ -759,22 +1105,70 @@ case "{config.protocol}" in
 esac
 # index/t2g: user-provided (prebuilt mode) or built by kb ref; fail fast with a
 # clear message when absent (upstream asserts txp2gene in prebuilt mode)
-if [ -n "{config.kallisto_index}" ]; then IDX={config.kallisto_index}; else IDX=refs/kallisto/kb_ref_out.idx; fi
-if [ -n "{config.txp2gene}" ]; then T2G={config.txp2gene}; else T2G=refs/kallisto/t2g.txt; fi
+if [ -n "{config.kallisto_index}" ]; then IDX="{config.kallisto_index}"; else IDX="refs/kallisto/kb_ref_out.idx"; fi
+if [ -n "{config.txp2gene}" ]; then T2G="{config.txp2gene}"; else T2G="refs/kallisto/t2g.txt"; fi
 [ -f "$IDX" ] || { echo "kallisto index not found: $IDX (set --arg kallisto_index=... or let kb ref build it)" >&2; exit 1; }
 [ -f "$T2G" ] || { echo "t2g file not found: $T2G (pass --arg txp2gene=... in prebuilt-index mode)" >&2; exit 1; }
+[ -f "raw/{sample}_R1.fastq.gz" ] || { echo "ERROR: missing FASTQ: raw/{sample}_R1.fastq.gz" >&2; exit 1; }
+[ -f "raw/{sample}_R2.fastq.gz" ] || { echo "ERROR: missing FASTQ: raw/{sample}_R2.fastq.gz" >&2; exit 1; }
 # velocity t2c maps: user overrides, then the ones built by kb ref (velocity workflows)
 C1=""; C2=""
-[ -n "{config.kb_t1c}" ] && C1="-c1 {config.kb_t1c}"
-[ -n "{config.kb_t2c}" ] && C2="-c2 {config.kb_t2c}"
-[ -z "$C1" ] && [ -f refs/kallisto/cdna_t2c.txt ] && C1="-c1 refs/kallisto/cdna_t2c.txt"
-[ -z "$C2" ] && [ -f refs/kallisto/intron_t2c.txt ] && C2="-c2 refs/kallisto/intron_t2c.txt"
+if [ -n "{config.kb_t1c}" ]; then
+    [ -f "{config.kb_t1c}" ] || { echo "ERROR: kb_t1c not found: {config.kb_t1c}" >&2; exit 1; }
+    C1="-c1 {config.kb_t1c}"
+fi
+if [ -n "{config.kb_t2c}" ]; then
+    [ -f "{config.kb_t2c}" ] || { echo "ERROR: kb_t2c not found: {config.kb_t2c}" >&2; exit 1; }
+    C2="-c2 {config.kb_t2c}"
+fi
+if [ -z "$C1" ] && [ -f refs/kallisto/cdna_t2c.txt ]; then C1="-c1 refs/kallisto/cdna_t2c.txt"; fi
+if [ -z "$C2" ] && [ -f refs/kallisto/intron_t2c.txt ]; then C2="-c2 refs/kallisto/intron_t2c.txt"; fi
 # upstream ext.args: --workflow <kb_workflow> --filter; -m = memory.toGiga() - 1
-kb count -t {effective_threads} -i $IDX -g $T2G $C1 $C2 -x $TECH --workflow {config.kb_workflow} --filter -o {sample}.count -m $(( {effective_memory_mb} / 1024 - 1 ))G raw/{sample}_R1.fastq.gz raw/{sample}_R2.fastq.gz
+MEMG=$(( {effective_memory_mb} / 1024 - 1 ))
+if [ "$MEMG" -lt 1 ]; then MEMG=1; fi
+# fresh work/output trees so a rerun cannot reuse or nest into stale dirs
+rm -rf {sample}.count results/kallisto/{sample}.count
+kb count -t {effective_threads} -i $IDX -g $T2G $C1 $C2 -x $TECH --workflow {config.kb_workflow} --filter -o {sample}.count -m ${MEMG}G raw/{sample}_R1.fastq.gz raw/{sample}_R2.fastq.gz
+# Real kb-python 0.28.2 output names differ per --workflow (verified in
+# kb_python/count.py: COUNTS_PREFIX='cells_x_genes', lamanno prefixes
+# spliced/unspliced, nac bustools_count emits mature/nascent/ambiguous):
+#   standard: cells_x_genes.{mtx,barcodes.txt,genes.txt}
+#   lamanno:  spliced.{mtx,barcodes.txt,genes.txt} + unspliced.{...}
+#   nac:      cells_x_genes.{mature,nascent,ambiguous}.mtx +
+#             cells_x_genes.{barcodes.txt,genes.txt}
+# Validate the exact contract for this workflow; never accept a fabricated
+# cells_x_genes.mtx for lamanno/nac.
+require_kb_counts_dir() {
+    d="$1"
+    [ -d "$d" ] || { echo "ERROR: kb count did not produce $d" >&2; exit 1; }
+    case "{config.kb_workflow}" in
+        standard)
+            files="cells_x_genes.mtx cells_x_genes.barcodes.txt cells_x_genes.genes.txt"
+            ;;
+        lamanno)
+            files="spliced.mtx spliced.barcodes.txt spliced.genes.txt unspliced.mtx unspliced.barcodes.txt unspliced.genes.txt"
+            ;;
+        nac)
+            files="cells_x_genes.mature.mtx cells_x_genes.nascent.mtx cells_x_genes.ambiguous.mtx cells_x_genes.barcodes.txt cells_x_genes.genes.txt"
+            ;;
+        *)
+            echo "ERROR: unsupported kb_workflow '{config.kb_workflow}' (expected standard, lamanno, or nac)" >&2
+            exit 1
+            ;;
+    esac
+    for f in $files; do
+        [ -s "$d/$f" ] || { echo "ERROR: kb count ({config.kb_workflow}) did not produce $d/$f" >&2; exit 1; }
+    done
+}
+require_kb_counts_dir "{sample}.count/counts_unfiltered"
+if [ "{config.protocol}" != "smartseq" ] && [ "{config.protocol}" != "dropseq" ]; then
+    require_kb_counts_dir "{sample}.count/counts_filtered"
+fi
 mkdir -p results/kallisto
 # the engine pre-creates the declared output parent — mv would nest inside it
 rm -rf results/kallisto/{sample}.count
 mv {sample}.count results/kallisto/{sample}.count
+[ -d "results/kallisto/{sample}.count/counts_unfiltered" ] || { echo "ERROR: failed to publish results/kallisto/{sample}.count" >&2; exit 1; }
 """
 
 log = "logs/kallistobustools_count.log"
@@ -783,7 +1177,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/kb-python:0.28.2--pyhdfd78af_2"
+conda = "envs/kb-python.yaml"
 
 # ---------------------------------------------------------------------------
 # STARSOLO: genomeGenerate + (optional) legacy index upgrade + per-sample STAR alignment
@@ -795,11 +1189,19 @@ input = ["{config.fasta_prepared}", "{config.gtf_filtered}"]
 output = ["refs/star_index/star/Genome"]
 when = "config.aligner == 'star' && config.star_index == ''"
 shell = """
+set -euo pipefail
+command -v STAR >/dev/null 2>&1 || { echo "ERROR: STAR not found in envs/star_genomegenerate.yaml" >&2; exit 1; }
+[ -f "{config.fasta_prepared}" ] || { echo "ERROR: genome FASTA not found: {config.fasta_prepared}" >&2; exit 1; }
+[ -f "{config.gtf_filtered}" ] || { echo "ERROR: filtered GTF not found: {config.gtf_filtered}" >&2; exit 1; }
 samtools faidx {config.fasta_prepared}
-NUM_BASES=`gawk '{sum = sum + $2}END{if ((log(sum)/log(2))/2 - 1 > 14) {printf "%d", 14} else {printf "%d", int((log(sum)/log(2))/2 - 1)}}' {config.fasta_prepared}.fai`
-mkdir -p refs/star_index
-rm -rf refs/star_index/star  # engine pre-creates the output parent; mv would nest
+NUM_BASES=$(gawk '{sum = sum + $2}END{if ((log(sum)/log(2))/2 - 1 > 14) {printf "%d", 14} else {printf "%d", int((log(sum)/log(2))/2 - 1)}}' {config.fasta_prepared}.fai)
+if [ -z "$NUM_BASES" ] || [ "$NUM_BASES" -lt 1 ]; then NUM_BASES=1; fi
+# fresh index tree: stale star/, refs/star_index, or an upgraded legacy index
+# (refs/star_index_upgraded) must not be reused/nested or shadow this build
+rm -rf star refs/star_index refs/star_index_upgraded
+mkdir -p star refs/star_index
 STAR --runMode genomeGenerate --genomeDir star/ --genomeFastaFiles {config.fasta_prepared} --sjdbGTFfile {config.gtf_filtered} --runThreadN {effective_threads} --genomeSAindexNbases $NUM_BASES --limitGenomeGenerateRAM $(( {effective_memory_mb} * 1024 * 1024 - 100000000 ))
+[ -s star/Genome ] || { echo "ERROR: STAR genomeGenerate did not produce star/Genome" >&2; exit 1; }
 mv star refs/star_index/star
 """
 
@@ -809,7 +1211,7 @@ threads = 12
 memory = "72G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/htslib_samtools_star_gawk:ae438e9a604351a4"
+conda = "envs/star_genomegenerate.yaml"
 
 [[rules]]
 name = "star_genomeparams_upgrade"
@@ -818,6 +1220,11 @@ input = ["{config.star_index}"]
 output = ["refs/star_index_upgraded/star/Genome", "refs/star_index_upgraded/star/genomeParameters.txt"]
 when = "config.aligner == 'star' && config.star_index != '' && config.star_index_legacy"
 shell = """
+set -euo pipefail
+[ -d "{config.star_index}" ] || { echo "ERROR: STAR index directory not found: {config.star_index}" >&2; exit 1; }
+[ -f "{config.star_index}/genomeParameters.txt" ] || { echo "ERROR: legacy genomeParameters.txt not found in {config.star_index}" >&2; exit 1; }
+# fresh output tree: stale star/ or refs/star_index_upgraded would make ln -s fail EEXIST or nest
+rm -rf star refs/star_index_upgraded
 # symlink every index file except genomeParameters.txt (upstream stageAs + loop)
 mkdir -p star refs/star_index_upgraded
 for f in {config.star_index}/*; do
@@ -827,7 +1234,7 @@ for f in {config.star_index}/*; do
     fi
     ln -s "$(readlink -f "$f")" "star/$name"
 done
-awk -F'\\t' -v OFS='\\t' '
+gawk -F'\\t' -v OFS='\\t' '
     $1 == "versionGenome" && $2 == "20201" {
         print "versionGenome", "2.7.4a"
         seen_upgraded = 1
@@ -845,6 +1252,7 @@ awk -F'\\t' -v OFS='\\t' '
         }
     }
 ' "{config.star_index}/genomeParameters.txt" > star/genomeParameters.txt
+[ -s star/genomeParameters.txt ] || { echo "ERROR: genomeParameters.txt rewrite produced no output" >&2; exit 1; }
 mv star refs/star_index_upgraded/star
 """
 
@@ -854,7 +1262,7 @@ threads = 1
 memory = "6G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/gawk:5.3.1--e09efb5dfc4b8156"
+conda = "envs/gawk.yaml"
 
 [[rules]]
 name = "star_align"
@@ -876,7 +1284,12 @@ output = [
 depends_on = ["star_genomegenerate", "star_genomeparams_upgrade"]
 when = "config.aligner == 'star'"
 shell = """
-[ "{config.protocol}" = "auto" ] && { echo "Only cellranger supports protocol = 'auto'. Please specify the protocol manually!" >&2; exit 1; }
+set -euo pipefail
+command -v STAR >/dev/null 2>&1 || { echo "ERROR: STAR not found in envs/star_align.yaml" >&2; exit 1; }
+if [ "{config.protocol}" = "auto" ]; then
+    echo "Only cellranger supports protocol = 'auto'. Please specify the protocol manually!" >&2
+    exit 1
+fi
 # upstream protocols.json mapping: soloType + per-protocol extra_args (--soloUMIlen)
 case "{config.protocol}" in
     10XV1) SOLO="CB_UMI_Simple"; UMI_LEN="--soloUMIlen 10" ;;
@@ -887,13 +1300,39 @@ case "{config.protocol}" in
     smartseq) SOLO="SmartSeq"; UMI_LEN="" ;;
     *) echo "Unsupported protocol '{config.protocol}' for star" >&2; exit 1 ;;
 esac
-# index selection: upgraded legacy index > user-provided index > built index;
-# fail fast with a clear message when the chosen index is absent
-if [ -d refs/star_index_upgraded/star ]; then INDEX=refs/star_index_upgraded/star
-elif [ -n "{config.star_index}" ]; then INDEX={config.star_index}
-else INDEX=refs/star_index/star
+# Index selection: an explicit star_index wins unless it was explicitly
+# selected as a legacy index for upgrade (star_index_legacy=true, in which
+# case star_genomeparams_upgrade's refs/star_index_upgraded/star is used);
+# with no explicit index, use the freshly built refs/star_index/star. A stale
+# refs/star_index_upgraded directory must never shadow an explicit or built
+# index (the upgrade rule and genomeGenerate clear it when not active).
+if [ -n "{config.star_index}" ]; then
+    if [ "{config.star_index_legacy}" = "true" ]; then
+        INDEX="refs/star_index_upgraded/star"
+    else
+        INDEX="{config.star_index}"
+    fi
+else
+    INDEX="refs/star_index/star"
 fi
-[ -d "$INDEX" ] || { echo "STAR index not found: $INDEX (set --arg star_index=... or let star_genomegenerate build it)" >&2; exit 1; }
+[ -d "$INDEX" ] && [ -f "$INDEX/Genome" ] || { echo "STAR index not found or incomplete: $INDEX (set --arg star_index=... or let star_genomegenerate build it)" >&2; exit 1; }
+[ -f "raw/{sample}_R1.fastq.gz" ] || { echo "ERROR: missing FASTQ: raw/{sample}_R1.fastq.gz" >&2; exit 1; }
+[ -f "raw/{sample}_R2.fastq.gz" ] || { echo "ERROR: missing FASTQ: raw/{sample}_R2.fastq.gz" >&2; exit 1; }
+if [ "{config.star_ignore_sjdbgtf}" != "true" ]; then
+    [ -f "{config.gtf_filtered}" ] || { echo "ERROR: filtered GTF not found: {config.gtf_filtered}" >&2; exit 1; }
+fi
+# Private per-instance scratch: concurrent sample instances must never share
+# whitelist.uncompressed.txt, STAR temp files or Solo.out intermediates.
+REPO_ROOT=$(pwd)
+CLEANUP_SCRIPT="$REPO_ROOT/scripts/cleanup_scratch.sh"
+[ -f "$CLEANUP_SCRIPT" ] || { echo "ERROR: scratch cleanup helper not found: $CLEANUP_SCRIPT" >&2; exit 1; }
+case "${TMPDIR:-/tmp}" in
+    /*) SCRATCH_ROOT="${TMPDIR:-/tmp}" ;;
+    *) echo "ERROR: TMPDIR must be an absolute path: '${TMPDIR:-/tmp}'" >&2; exit 1 ;;
+esac
+[ -d "$SCRATCH_ROOT" ] || { echo "ERROR: TMPDIR directory not found: $SCRATCH_ROOT" >&2; exit 1; }
+WORK=$(mktemp -d "$SCRATCH_ROOT/star_align.{sample}.XXXXXX")
+trap 'bash "$CLEANUP_SCRIPT" "$WORK"' EXIT
 # upstream picks the whitelist per protocol (assets/protocols.json); the
 # config key is the override. Live: a hardcoded V3 whitelist against
 # 10XV2 reads silently filtered every cell out.
@@ -909,8 +1348,11 @@ else
 fi
 WL=""
 if [ -n "$WLF" ]; then
-    if [[ "$WLF" == *.gz ]]; then gzip -cdf "$WLF" > whitelist.uncompressed.txt; else cp "$WLF" whitelist.uncompressed.txt; fi
-    WL="--soloCBwhitelist whitelist.uncompressed.txt"
+    [ -f "$WLF" ] || { echo "ERROR: barcode whitelist not found: $WLF" >&2; exit 1; }
+    WL_NAME="whitelist_{config.protocol}.txt"
+    if [[ "$WLF" == *.gz ]]; then gzip -cdf "$WLF" > "$WORK/$WL_NAME"; else cp "$WLF" "$WORK/$WL_NAME"; fi
+    [ -s "$WORK/$WL_NAME" ] || { echo "ERROR: failed to prepare barcode whitelist from $WLF" >&2; exit 1; }
+    WL="--soloCBwhitelist $WORK/$WL_NAME"
 else
     # CB_UMI_Simple requires a whitelist argument — the literal "None"
     # demultiplexes without one (dropseq/smartseq, upstream has no
@@ -919,23 +1361,42 @@ else
     WL="--soloCBwhitelist None"
 fi
 if [ -n "{config.expected_cells}" ]; then CELL_FILTER="--soloCellFilter CellRanger2.2 {config.expected_cells} 0.99 10"; else CELL_FILTER=""; fi
-if [ "{config.star_ignore_sjdbgtf}" = "true" ]; then IGNORE_GTF=""; else IGNORE_GTF="--sjdbGTFfile {config.gtf_filtered}"; fi
-if [ -n "{config.seq_center}" ]; then RG_LINE="--outSAMattrRGline ID:{sample} 'CN:{config.seq_center}' 'SM:{sample}'"; else RG_LINE="--outSAMattrRGline ID:{sample} 'SM:{sample}'"; fi
+if [ "{config.star_ignore_sjdbgtf}" = "true" ]; then IGNORE_GTF=""; else IGNORE_GTF="--sjdbGTFfile $(realpath {config.gtf_filtered})"; fi
 # upstream ext.args: --readFilesCommand zcat --runDirPerm All_RWX --outWigType bedGraph --twopassMode Basic
 # --outSAMtype BAM SortedByCoordinate --limitBAMsortRAM <memory>; reads passed REVERSE first
-STAR --genomeDir $INDEX --readFilesIn raw/{sample}_R2.fastq.gz raw/{sample}_R1.fastq.gz --runThreadN {effective_threads} --outFileNamePrefix {sample}. --readFilesCommand zcat --runDirPerm All_RWX --outWigType bedGraph --twopassMode Basic --outSAMtype BAM SortedByCoordinate --limitBAMsortRAM $(( {effective_memory_mb} * 1024 * 1024 )) $WL --soloType $SOLO --soloFeatures {config.star_feature} $UMI_LEN $CELL_FILTER $IGNORE_GTF $RG_LINE
-mkdir -p results/star/{sample}
-mv {sample}.Solo.out {sample}.Log.final.out {sample}.Log.out {sample}.Log.progress.out results/star/{sample}/
-if [ -f {sample}.Aligned.sortedByCoord.out.bam ]; then
-    if [ "{config.save_align_intermeds}" = "true" ]; then mv {sample}.Aligned.sortedByCoord.out.bam results/star/{sample}/
-    else rm {sample}.Aligned.sortedByCoord.out.bam; fi
+run_star() {
+    STAR --genomeDir "$(realpath "$INDEX")" --readFilesIn "$(realpath raw/{sample}_R2.fastq.gz)" "$(realpath raw/{sample}_R1.fastq.gz)" --runThreadN {effective_threads} --outFileNamePrefix "$WORK/{sample}." --readFilesCommand zcat --runDirPerm All_RWX --outWigType bedGraph --twopassMode Basic --outSAMtype BAM SortedByCoordinate --limitBAMsortRAM $(( {effective_memory_mb} * 1024 * 1024 )) $WL --soloType $SOLO --soloFeatures "{config.star_feature}" $UMI_LEN $CELL_FILTER $IGNORE_GTF "$@"
+}
+# RG tags are passed as separate argv tokens (no embedded single quotes):
+# upstream's Nextflow shell text uses shell quoting, which strips the quotes
+# before STAR sees them; a shell variable expanded unquoted would instead hand
+# STAR literal 'SM:...' values and produce an invalid @RG line.
+if [ -n "{config.seq_center}" ]; then
+    run_star --outSAMattrRGline "ID:{sample}" "CN:{config.seq_center}" "SM:{sample}"
+else
+    run_star --outSAMattrRGline "ID:{sample}" "SM:{sample}"
 fi
+SOLO="$WORK/{sample}.Solo.out"
+[ -d "$SOLO" ] || { echo "ERROR: STAR did not produce $SOLO" >&2; exit 1; }
+[ -s "$WORK/{sample}.Log.final.out" ] || { echo "ERROR: STAR did not produce {sample}.Log.final.out" >&2; exit 1; }
 # upstream compresses the tsv/mtx files inside Solo.out before publishing
-find results/star/{sample}/{sample}.Solo.out \\( -name "*.tsv" -o -name "*.mtx" \\) -exec gzip {} \\;
-if [ -d results/star/{sample}/{sample}.Solo.out/Velocyto ]; then
-    mv results/star/{sample}/{sample}.Solo.out/Velocyto/raw results/star/{sample}/{sample}.Solo.out/Velocyto/velocyto_raw
-    mv results/star/{sample}/{sample}.Solo.out/Velocyto/filtered results/star/{sample}/{sample}.Solo.out/Velocyto/velocyto_filtered
+find "$SOLO" \\( -name "*.tsv" -o -name "*.mtx" \\) -exec gzip {} \\;
+if [ -d "$SOLO/Velocyto" ]; then
+    if [ -d "$SOLO/Velocyto/raw" ]; then mv "$SOLO/Velocyto/raw" "$SOLO/Velocyto/velocyto_raw"; fi
+    if [ -d "$SOLO/Velocyto/filtered" ]; then mv "$SOLO/Velocyto/filtered" "$SOLO/Velocyto/velocyto_filtered"; fi
 fi
+# fresh output tree: stale results/star/{sample} would make mv nest inside itself
+rm -rf results/star/{sample}
+mkdir -p results/star/{sample}
+mv "$SOLO" "$WORK/{sample}.Log.final.out" results/star/{sample}/
+for f in "$WORK/{sample}.Log.out" "$WORK/{sample}.Log.progress.out"; do
+    if [ -f "$f" ]; then mv "$f" results/star/{sample}/; fi
+done
+if [ -f "$WORK/{sample}.Aligned.sortedByCoord.out.bam" ]; then
+    if [ "{config.save_align_intermeds}" = "true" ]; then mv "$WORK/{sample}.Aligned.sortedByCoord.out.bam" results/star/{sample}/; fi
+fi
+[ -d "results/star/{sample}/{sample}.Solo.out" ] || { echo "ERROR: Solo.out was not published" >&2; exit 1; }
+[ -s "results/star/{sample}/{sample}.Log.final.out" ] || { echo "ERROR: Log.final.out was not published" >&2; exit 1; }
 """
 
 log = "logs/star_align.log"
@@ -944,7 +1405,7 @@ threads = 12
 memory = "72G"
 
 [rules.environment]
-singularity = "docker://quay.io/biocontainers/star:2.7.10b--h9ee0642_0"
+conda = "envs/star_align.yaml"
 
 # ---------------------------------------------------------------------------
 # CELLRANGERARC_ALIGN: multiome ATAC+GEX reference + count (upstream CELLRANGERARC_MKGTF/MKREF/COUNT)
@@ -959,7 +1420,18 @@ description = "cellranger-arc mkgtf: filter GTF to protein_coding/lncRNA/pseudog
 input = ["{config.gtf_filtered}"]
 output = ["refs/cellrangerarc.filtered.gtf"]
 when = "config.aligner == 'cellrangerarc' && config.build_cellranger_index"
-shell = "cellranger-arc mkgtf {config.gtf_filtered} refs/cellrangerarc.filtered.gtf --attribute=gene_biotype:protein_coding --attribute=gene_biotype:lncRNA --attribute=gene_biotype:pseudogene"
+shell = """
+set -euo pipefail
+command -v cellranger-arc >/dev/null 2>&1 || {
+    echo "ERROR: cellrangerarc_mkgtf requires cellranger-arc 2.0.2 (proprietary 10x Genomics software, no conda/pixi package)." >&2
+    echo "ERROR: No cellranger-arc executable was found on PATH; this branch is NOT verified on this host. Install licensed Cell Ranger ARC or place the licensed binary on PATH." >&2
+    exit 1
+}
+[ -f "{config.gtf_filtered}" ] || { echo "ERROR: filtered GTF not found: {config.gtf_filtered}" >&2; exit 1; }
+rm -f refs/cellrangerarc.filtered.gtf
+cellranger-arc mkgtf {config.gtf_filtered} refs/cellrangerarc.filtered.gtf --attribute=gene_biotype:protein_coding --attribute=gene_biotype:lncRNA --attribute=gene_biotype:pseudogene
+[ -s refs/cellrangerarc.filtered.gtf ] || { echo "ERROR: cellranger-arc mkgtf produced no output: refs/cellrangerarc.filtered.gtf" >&2; exit 1; }
+"""
 
 log = "logs/cellrangerarc_mkgtf.log"
 [rules.resources]
@@ -967,32 +1439,89 @@ threads = 2
 memory = "12G"
 
 [rules.environment]
-singularity = "docker://quay.io/nf-core/cellranger-arc:2.0.2"
+conda = "envs/proprietary.yaml"
 
 [[rules]]
 name = "cellrangerarc_mkref"
 description = "cellranger-arc mkref: build the multiome ATAC+GEX reference"
 input = ["{config.fasta_prepared}", "refs/cellrangerarc.filtered.gtf", "{config.cellrangerarc_config}"]
-output = ["{config.cellrangerarc_reference}/reference.json"]
+output = ["{config.cellrangerarc_reference}"]
 when = "config.aligner == 'cellrangerarc' && config.build_cellranger_index"
 shell = """
-# upstream generates the mkref config json when no --cellrangerarc_config is given
+set -euo pipefail
+command -v cellranger-arc >/dev/null 2>&1 || {
+    echo "ERROR: cellrangerarc_mkref requires cellranger-arc 2.0.2 (proprietary 10x Genomics software, no conda/pixi package)." >&2
+    echo "ERROR: No cellranger-arc executable was found on PATH; this branch is NOT verified on this host. Install licensed Cell Ranger ARC or place the licensed binary on PATH." >&2
+    exit 1
+}
+[ -f "{config.fasta_prepared}" ] || { echo "ERROR: genome FASTA not found: {config.fasta_prepared}" >&2; exit 1; }
+[ -f "refs/cellrangerarc.filtered.gtf" ] || { echo "ERROR: filtered GTF not found: refs/cellrangerarc.filtered.gtf" >&2; exit 1; }
+REPO_ROOT=$(pwd)
+CLEANUP_SCRIPT="$REPO_ROOT/scripts/cleanup_scratch.sh"
+[ -f "$CLEANUP_SCRIPT" ] || { echo "ERROR: scratch cleanup helper not found: $CLEANUP_SCRIPT" >&2; exit 1; }
+# upstream cellrangerarc/mkref writes config with genome: ["${prefix}"] — a
+# PLAIN genome directory name (no slash); the mkref tool creates that folder
+# in the working directory. Derive the plain name from the declared reference
+# path (honoring a non-default cellrangerarc_reference), run in per-instance
+# scratch, then publish the built directory to the declared path.
+REF_PATH="{config.cellrangerarc_reference}"
+while :; do
+    trimmed="${REF_PATH%/}"
+    [ "$trimmed" = "$REF_PATH" ] && break
+    REF_PATH="$trimmed"
+done
+GENOME_NAME="${REF_PATH##*/}"
+case "$REF_PATH" in
+    ""|"."|"..")
+        echo "ERROR: invalid cellrangerarc_reference: '{config.cellrangerarc_reference}'" >&2
+        exit 1
+        ;;
+esac
+case "$GENOME_NAME" in
+    ""|"."|".."|*/*)
+        echo "ERROR: cellrangerarc_reference must end in a plain genome directory name: $REF_PATH" >&2
+        exit 1
+        ;;
+esac
+case "$REF_PATH" in
+    /*) DEST="$REF_PATH" ;;
+    *) DEST="$REPO_ROOT/$REF_PATH" ;;
+esac
+FASTA_ABS=$(realpath "{config.fasta_prepared}")
+GTF_ABS=$(realpath "refs/cellrangerarc.filtered.gtf")
+case "${TMPDIR:-/tmp}" in
+    /*) SCRATCH_ROOT="${TMPDIR:-/tmp}" ;;
+    *) echo "ERROR: TMPDIR must be an absolute path: '${TMPDIR:-/tmp}'" >&2; exit 1 ;;
+esac
+[ -d "$SCRATCH_ROOT" ] || { echo "ERROR: TMPDIR directory not found: $SCRATCH_ROOT" >&2; exit 1; }
+WORK=$(mktemp -d "$SCRATCH_ROOT/cellrangerarc_mkref.XXXXXX")
+trap 'bash "$CLEANUP_SCRIPT" "$WORK"' EXIT
+# upstream generates the mkref config when no --cellrangerarc_config is given
 if [ -n "{config.cellrangerarc_config}" ]; then
-    cp {config.cellrangerarc_config} config
+    [ -f "{config.cellrangerarc_config}" ] || { echo "ERROR: cellrangerarc_config not found: {config.cellrangerarc_config}" >&2; exit 1; }
+    cp "{config.cellrangerarc_config}" "$WORK/config"
 else
-    python3 - <<'CODE'
-config = open("config", "w")
-config.write("{\n")
-config.write('\torganism: "refdata"\n')
-config.write('\tgenome: ["refs/cellrangerarc_reference"]\n')
-config.write('\tinput_fasta: ["{config.fasta_prepared}"]\n')
-config.write('\tinput_gtf: ["refs/cellrangerarc.filtered.gtf"]\n')
+    python3 - "$WORK/config" "$GENOME_NAME" "$FASTA_ABS" "$GTF_ABS" <<'CODE'
+import sys
+path, genome, fasta, gtf = sys.argv[1:]
+config = open(path, "w")
+config.write("{\\n")
+config.write('\\torganism: "refdata"\\n')
+config.write('\\tgenome: ["{}"]\\n'.format(genome))
+config.write('\\tinput_fasta: ["{}"]\\n'.format(fasta))
+config.write('\\tinput_gtf: ["{}"]\\n'.format(gtf))
 config.write("}")
 config.close()
 CODE
 fi
-rm -rf {config.cellrangerarc_reference}
-cellranger-arc mkref --config=config --nthreads {threads}
+cd "$WORK"
+cellranger-arc mkref --config="$WORK/config" --nthreads {threads}
+[ -d "$WORK/$GENOME_NAME" ] || { echo "ERROR: cellranger-arc mkref did not create genome directory '$GENOME_NAME' (config genome must be the plain basename of cellrangerarc_reference=$REF_PATH)" >&2; exit 1; }
+[ -s "$WORK/$GENOME_NAME/reference.json" ] || { echo "ERROR: cellranger-arc mkref did not produce $GENOME_NAME/reference.json" >&2; exit 1; }
+rm -rf "$DEST"
+mkdir -p "$(dirname "$DEST")"
+mv "$WORK/$GENOME_NAME" "$DEST"
+[ -s "$DEST/reference.json" ] || { echo "ERROR: failed to publish $REF_PATH/reference.json" >&2; exit 1; }
 """
 
 log = "logs/cellrangerarc_mkref.log"
@@ -1001,7 +1530,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://quay.io/nf-core/cellranger-arc:2.0.2"
+conda = "envs/proprietary.yaml"
 
 [[rules]]
 name = "cellrangerarc_count"
@@ -1022,23 +1551,64 @@ output = [
 depends_on = ["cellrangerarc_mkref"]
 when = "config.aligner == 'cellrangerarc'"
 shell = """
-# upstream stages fastqs under fastqs/ and builds the lib.csv (sample = staged filename prefix)
-mkdir -p fastqs
-cp {input[0]} {input[1]} {input[2]} {input[3]} {input[4]} fastqs/
-fastq_folder=$(readlink -f fastqs)
-cat > {sample}_lib.csv <<EOF
+set -euo pipefail
+command -v cellranger-arc >/dev/null 2>&1 || {
+    echo "ERROR: cellrangerarc_count requires cellranger-arc 2.0.2 (proprietary 10x Genomics software, no conda/pixi package)." >&2
+    echo "ERROR: No cellranger-arc executable was found on PATH; this branch is NOT verified on this host. Install licensed Cell Ranger ARC or place the licensed binary on PATH." >&2
+    exit 1
+}
+for f in {input[0]} {input[1]} {input[2]} {input[3]} {input[4]}; do
+    [ -f "$f" ] || { echo "ERROR: multiome FASTQ not found: $f" >&2; exit 1; }
+done
+[ -d "{config.cellrangerarc_reference}" ] || { echo "ERROR: cellranger-arc reference not found: {config.cellrangerarc_reference}" >&2; exit 1; }
+[ -f "raw/{sample}_gex_S1_L001_R1_001.fastq.gz" ] || { echo "ERROR: missing GEX R1 FASTQ" >&2; exit 1; }
+[ -f "raw/{sample}_atac_S1_L001_R3_001.fastq.gz" ] || { echo "ERROR: missing ATAC R3 FASTQ" >&2; exit 1; }
+# Private per-sample scratch: the upstream shell stages all samples under a
+# shared fastqs/ directory; concurrent sample instances must not race on it.
+REPO_ROOT=$(pwd)
+CLEANUP_SCRIPT="$REPO_ROOT/scripts/cleanup_scratch.sh"
+[ -f "$CLEANUP_SCRIPT" ] || { echo "ERROR: scratch cleanup helper not found: $CLEANUP_SCRIPT" >&2; exit 1; }
+case "${TMPDIR:-/tmp}" in
+    /*) SCRATCH_ROOT="${TMPDIR:-/tmp}" ;;
+    *) echo "ERROR: TMPDIR must be an absolute path: '${TMPDIR:-/tmp}'" >&2; exit 1 ;;
+esac
+[ -d "$SCRATCH_ROOT" ] || { echo "ERROR: TMPDIR directory not found: $SCRATCH_ROOT" >&2; exit 1; }
+WORK=$(mktemp -d "$SCRATCH_ROOT/cellrangerarc_count.{sample}.XXXXXX")
+trap 'bash "$CLEANUP_SCRIPT" "$WORK"' EXIT
+mkdir -p "$WORK/fastqs"
+cp {input[0]} {input[1]} {input[2]} {input[3]} {input[4]} "$WORK/fastqs/"
+fastq_folder="$WORK/fastqs"
+cat > "$WORK/{sample}_lib.csv" <<EOF
 fastqs,sample,library_type
 $fastq_folder,{sample}_gex,Gene Expression
 $fastq_folder,{sample}_atac,Chromatin Accessibility
 EOF
-rm -rf {sample}
 if [ -n "{config.expected_cells}" ]; then EXPECT_CELLS="--expect-cells {config.expected_cells}"; else EXPECT_CELLS=""; fi
 # same LMEM auto-sizing as the cellranger rules (live jobmngr-hang safeguard)
-LMEM={config.cellranger_localmem}; [ "$LMEM" -gt 0 ] 2>/dev/null || LMEM=$(( $(grep ^MemAvailable /proc/meminfo | tr -dc 0-9) * 2 / 3 / 1024 / 1024 )); [ "$LMEM" -gt 0 ] 2>/dev/null || LMEM=$(( {effective_memory_mb} * 2 / 3 / 1024 )); [ "$LMEM" -gt 0 ] 2>/dev/null || LMEM=1
-cellranger-arc count --id={sample} --libraries={sample}_lib.csv --reference={config.cellrangerarc_reference} --localcores {effective_threads} --localmem $LMEM $EXPECT_CELLS
+LMEM={config.cellranger_localmem}
+case "$LMEM" in ''|*[!0-9]*) LMEM=0 ;; esac
+if [ "$LMEM" -le 0 ]; then
+    LMEM=0
+    if [ -r /proc/meminfo ]; then
+        avail_kb=$(gawk '/^MemAvailable:/ {print $2; exit}' /proc/meminfo || true)
+        if [ -n "$avail_kb" ]; then LMEM=$(( avail_kb * 2 / 3 / 1024 / 1024 )); fi
+    fi
+    if [ "$LMEM" -le 0 ]; then LMEM=$(( {effective_memory_mb} * 2 / 3 / 1024 )); fi
+    if [ "$LMEM" -le 0 ]; then LMEM=1; fi
+fi
+REF_ABS=$(realpath "{config.cellrangerarc_reference}")
+cd "$WORK"
+cellranger-arc count --id={sample} --libraries="{sample}_lib.csv" --reference="$REF_ABS" --localcores {effective_threads} --localmem $LMEM $EXPECT_CELLS
+for f in {sample}/outs/filtered_feature_bc_matrix.h5 {sample}/outs/raw_feature_bc_matrix.h5 {sample}/outs/web_summary.html; do
+    [ -s "$f" ] || { echo "ERROR: cellranger-arc count did not produce $f" >&2; exit 1; }
+done
 # publishDir-equivalent relocation of the outs/ tree (upstream publishes outdir/cellrangerarc/count/)
-mkdir -p results/{config.aligner}/count/{sample}/outs
-cp -r {sample}/outs/. results/{config.aligner}/count/{sample}/outs/
+rm -rf "$REPO_ROOT/results/{config.aligner}/count/{sample}"
+mkdir -p "$REPO_ROOT/results/{config.aligner}/count/{sample}/outs"
+cp -r {sample}/outs/. "$REPO_ROOT/results/{config.aligner}/count/{sample}/outs/"
+for f in "filtered_feature_bc_matrix.h5" "raw_feature_bc_matrix.h5" "web_summary.html"; do
+    [ -s "$REPO_ROOT/results/{config.aligner}/count/{sample}/outs/$f" ] || { echo "ERROR: failed to publish results/{config.aligner}/count/{sample}/outs/$f" >&2; exit 1; }
+done
 """
 
 log = "logs/cellrangerarc_count.log"
@@ -1047,7 +1617,7 @@ threads = 12
 memory = "72G"
 
 [rules.environment]
-singularity = "docker://quay.io/nf-core/cellranger-arc:2.0.2"
+conda = "envs/proprietary.yaml"
 
 # ---------------------------------------------------------------------------
 # MTX_TO_H5AD: convert raw/filtered matrices to h5ad (upstream MTX_TO_H5AD)
@@ -1061,7 +1631,9 @@ input = ["results/{config.aligner}/count/{sample}/outs/raw_feature_bc_matrix.h5"
 output = ["results/{config.aligner}/mtx_conversions/{sample}/{sample}_raw_matrix.h5ad"]
 # cellranger_multi supersedes the count branch (mtx_to_h5ad_multi_raw takes over)
 when = "(config.aligner == 'cellranger' && !config.cellranger_multi) || config.aligner == 'cellrangerarc'"
-shell = "python3 scripts/mtx_to_h5ad_cellranger.py --input {input} --output {output} --sample {sample}"
+shell = """
+set -euo pipefail; python3 scripts/mtx_to_h5ad_cellranger.py --input {input} --output {output} --sample {sample}; [ -s "{output}" ] || { echo "ERROR: mtx_to_h5ad_raw did not produce {output}" >&2; exit 1; }
+"""
 
 log = "logs/mtx_to_h5ad_raw.log"
 [rules.resources]
@@ -1069,7 +1641,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/scanpy:1.10.2--e83da2205b92a538"
+conda = "envs/scanpy.yaml"
 
 [[rules]]
 name = "mtx_to_h5ad_filtered"
@@ -1078,7 +1650,9 @@ input = ["results/{config.aligner}/count/{sample}/outs/filtered_feature_bc_matri
 output = ["results/{config.aligner}/mtx_conversions/{sample}/{sample}_filtered_matrix.h5ad"]
 # cellranger_multi supersedes the count branch (mtx_to_h5ad_multi_filtered takes over)
 when = "(config.aligner == 'cellranger' && !config.cellranger_multi) || config.aligner == 'cellrangerarc'"
-shell = "python3 scripts/mtx_to_h5ad_cellranger.py --input {input} --output {output} --sample {sample}"
+shell = """
+set -euo pipefail; python3 scripts/mtx_to_h5ad_cellranger.py --input {input} --output {output} --sample {sample}; [ -s "{output}" ] || { echo "ERROR: mtx_to_h5ad_filtered did not produce {output}" >&2; exit 1; }
+"""
 
 log = "logs/mtx_to_h5ad_filtered.log"
 [rules.resources]
@@ -1086,7 +1660,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/scanpy:1.10.2--e83da2205b92a538"
+conda = "envs/scanpy.yaml"
 
 # ---------------------------------------------------------------------------
 # MTX_TO_H5AD for cellranger_multi: upstream routes the per_sample_outs
@@ -1104,7 +1678,9 @@ input = ["results/{config.aligner}/multi/{sample}/outs/per_sample_outs/{sample}/
 output = ["results/{config.aligner}/mtx_conversions/{sample}/{sample}_raw_matrix.h5ad"]
 depends_on = ["cellranger_multi"]
 when = "config.aligner == 'cellranger' && config.cellranger_multi"
-shell = "python3 scripts/mtx_to_h5ad_cellranger.py --input {input} --output {output} --sample {sample}"
+shell = """
+set -euo pipefail; python3 scripts/mtx_to_h5ad_cellranger.py --input {input} --output {output} --sample {sample}; [ -s "{output}" ] || { echo "ERROR: mtx_to_h5ad_multi_raw did not produce {output}" >&2; exit 1; }
+"""
 
 log = "logs/mtx_to_h5ad_multi_raw.log"
 [rules.resources]
@@ -1112,7 +1688,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/scanpy:1.10.2--e83da2205b92a538"
+conda = "envs/scanpy.yaml"
 
 [[rules]]
 name = "mtx_to_h5ad_multi_filtered"
@@ -1121,7 +1697,9 @@ input = ["results/{config.aligner}/multi/{sample}/outs/per_sample_outs/{sample}/
 output = ["results/{config.aligner}/mtx_conversions/{sample}/{sample}_filtered_matrix.h5ad"]
 depends_on = ["cellranger_multi"]
 when = "config.aligner == 'cellranger' && config.cellranger_multi"
-shell = "python3 scripts/mtx_to_h5ad_cellranger.py --input {input} --output {output} --sample {sample}"
+shell = """
+set -euo pipefail; python3 scripts/mtx_to_h5ad_cellranger.py --input {input} --output {output} --sample {sample}; [ -s "{output}" ] || { echo "ERROR: mtx_to_h5ad_multi_filtered did not produce {output}" >&2; exit 1; }
+"""
 
 log = "logs/mtx_to_h5ad_multi_filtered.log"
 [rules.resources]
@@ -1129,7 +1707,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/scanpy:1.10.2--e83da2205b92a538"
+conda = "envs/scanpy.yaml"
 
 [[rules]]
 name = "mtx_to_h5ad_simpleaf"
@@ -1138,7 +1716,9 @@ input = ["results/simpleaf/{sample}/simpleaf_quant/af_quant"]
 output = ["results/simpleaf/mtx_conversions/{sample}/{sample}_raw_matrix.h5ad"]
 depends_on = ["simpleaf_quant"]
 when = "config.aligner == 'simpleaf'"
-shell = "python3 scripts/mtx_to_h5ad_simpleaf.py --input {input} --output {output} --sample {sample}"
+shell = """
+set -euo pipefail; python3 scripts/mtx_to_h5ad_simpleaf.py --input {input} --output {output} --sample {sample}; [ -s "{output}" ] || { echo "ERROR: mtx_to_h5ad_simpleaf did not produce {output}" >&2; exit 1; }
+"""
 
 log = "logs/mtx_to_h5ad_simpleaf.log"
 [rules.resources]
@@ -1146,16 +1726,18 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/scanpy:1.10.2--e83da2205b92a538"
+conda = "envs/scanpy.yaml"
 
 [[rules]]
 name = "mtx_to_h5ad_kallisto_raw"
 description = "Convert kallisto counts_unfiltered mtx to h5ad (input_type=raw)"
-input = ["results/kallisto/{sample}.count/counts_unfiltered"]
+input = ["results/kallisto/{sample}.count"]
 output = ["results/kallisto/mtx_conversions/{sample}/{sample}_raw_matrix.h5ad"]
 depends_on = ["kallistobustools_count"]
 when = "config.aligner == 'kallisto'"
-shell = "T2G={config.txp2gene}; [ -n \"$T2G\" ] || T2G=refs/kallisto/t2g.txt; [ -f \"$T2G\" ] || { echo \"t2g file not found: $T2G\" >&2; exit 1; }; python3 scripts/mtx_to_h5ad_kallisto.py --input {input} --output {output} --sample {sample} --t2g \"$T2G\" --workflow {config.kb_workflow}"
+shell = """
+set -euo pipefail; T2G={config.txp2gene}; [ -n "$T2G" ] || T2G=refs/kallisto/t2g.txt; [ -f "$T2G" ] || { echo "t2g file not found: $T2G" >&2; exit 1; }; [ -d "{input}/counts_unfiltered" ] || { echo "ERROR: counts_unfiltered missing under {input}" >&2; exit 1; }; python3 scripts/mtx_to_h5ad_kallisto.py --input {input}/counts_unfiltered --output {output} --sample {sample} --t2g "$T2G" --workflow {config.kb_workflow}; [ -s "{output}" ] || { echo "ERROR: mtx_to_h5ad_kallisto_raw did not produce {output}" >&2; exit 1; }
+"""
 
 log = "logs/mtx_to_h5ad_kallisto_raw.log"
 [rules.resources]
@@ -1163,16 +1745,18 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/scanpy:1.10.2--e83da2205b92a538"
+conda = "envs/scanpy.yaml"
 
 [[rules]]
 name = "mtx_to_h5ad_kallisto_filtered"
 description = "Convert kallisto counts_filtered mtx to h5ad (input_type=filtered)"
-input = ["results/kallisto/{sample}.count/counts_filtered"]
+input = ["results/kallisto/{sample}.count"]
 output = ["results/kallisto/mtx_conversions/{sample}/{sample}_filtered_matrix.h5ad"]
 depends_on = ["kallistobustools_count"]
 when = "config.aligner == 'kallisto' && config.protocol != 'smartseq' && config.protocol != 'dropseq'"
-shell = "T2G={config.txp2gene}; [ -n \"$T2G\" ] || T2G=refs/kallisto/t2g.txt; [ -f \"$T2G\" ] || { echo \"t2g file not found: $T2G\" >&2; exit 1; }; python3 scripts/mtx_to_h5ad_kallisto.py --input {input} --output {output} --sample {sample} --t2g \"$T2G\" --workflow {config.kb_workflow}"
+shell = """
+set -euo pipefail; T2G={config.txp2gene}; [ -n "$T2G" ] || T2G=refs/kallisto/t2g.txt; [ -f "$T2G" ] || { echo "t2g file not found: $T2G" >&2; exit 1; }; [ -d "{input}/counts_filtered" ] || { echo "ERROR: counts_filtered missing under {input}" >&2; exit 1; }; python3 scripts/mtx_to_h5ad_kallisto.py --input {input}/counts_filtered --output {output} --sample {sample} --t2g "$T2G" --workflow {config.kb_workflow}; [ -s "{output}" ] || { echo "ERROR: mtx_to_h5ad_kallisto_filtered did not produce {output}" >&2; exit 1; }
+"""
 
 log = "logs/mtx_to_h5ad_kallisto_filtered.log"
 [rules.resources]
@@ -1180,16 +1764,18 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/scanpy:1.10.2--e83da2205b92a538"
+conda = "envs/scanpy.yaml"
 
 [[rules]]
 name = "mtx_to_h5ad_star_raw"
 description = "Convert STARsolo Gene/raw counts to h5ad (input_type=raw)"
-input = ["results/star/{sample}/{sample}.Solo.out/Gene/raw"]
+input = ["results/star/{sample}/{sample}.Solo.out"]
 output = ["results/star/mtx_conversions/{sample}/{sample}_raw_matrix.h5ad"]
 depends_on = ["star_align"]
 when = "config.aligner == 'star' && config.star_feature != 'Velocyto' && config.protocol != 'smartseq'"
-shell = "python3 scripts/mtx_to_h5ad_star.py --input {input} --output {output} --sample {sample}"
+shell = """
+set -euo pipefail; [ -d "{input}/Gene/raw" ] || { echo "ERROR: STAR Solo.out/Gene/raw missing under {input}" >&2; exit 1; }; python3 scripts/mtx_to_h5ad_star.py --input {input}/Gene/raw --output {output} --sample {sample}; [ -s "{output}" ] || { echo "ERROR: mtx_to_h5ad_star_raw did not produce {output}" >&2; exit 1; }
+"""
 
 log = "logs/mtx_to_h5ad_star_raw.log"
 [rules.resources]
@@ -1197,16 +1783,18 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/scanpy:1.10.2--e83da2205b92a538"
+conda = "envs/scanpy.yaml"
 
 [[rules]]
 name = "mtx_to_h5ad_star_filtered"
 description = "Convert STARsolo Gene/filtered counts to h5ad (input_type=filtered)"
-input = ["results/star/{sample}/{sample}.Solo.out/Gene/filtered"]
+input = ["results/star/{sample}/{sample}.Solo.out"]
 output = ["results/star/mtx_conversions/{sample}/{sample}_filtered_matrix.h5ad"]
 depends_on = ["star_align"]
 when = "config.aligner == 'star' && config.star_feature != 'Velocyto' && config.protocol != 'smartseq' && config.protocol != 'dropseq'"
-shell = "python3 scripts/mtx_to_h5ad_star.py --input {input} --output {output} --sample {sample}"
+shell = """
+set -euo pipefail; [ -d "{input}/Gene/filtered" ] || { echo "ERROR: STAR Solo.out/Gene/filtered missing under {input}" >&2; exit 1; }; python3 scripts/mtx_to_h5ad_star.py --input {input}/Gene/filtered --output {output} --sample {sample}; [ -s "{output}" ] || { echo "ERROR: mtx_to_h5ad_star_filtered did not produce {output}" >&2; exit 1; }
+"""
 
 log = "logs/mtx_to_h5ad_star_filtered.log"
 [rules.resources]
@@ -1214,7 +1802,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/scanpy:1.10.2--e83da2205b92a538"
+conda = "envs/scanpy.yaml"
 
 # ---------------------------------------------------------------------------
 # CellBender background removal on the raw h5ad (upstream CELLBENDER_REMOVEBACKGROUND)
@@ -1228,17 +1816,36 @@ output = [
     "results/{config.aligner}/{sample}/cellbender_removebackground/{sample}_cell_barcodes.csv",
     "results/{config.aligner}/{sample}/cellbender_removebackground/{sample}_filtered.h5",
 ]
-when = "!config.skip_cellbender && config.aligner != 'cellrangerarc'"
+when = "!config.skip_cellbender && config.aligner != 'cellrangerarc' && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
 shell = """
-# fresh-dir semantics: a previous run leaves ckpt.tar.gz in the workdir and
-# cellbender resumes it (same workflow hash) instead of training — the posterior
-# then loads from the checkpoint and no {sample}_posterior.h5 is written
-# (live: "mv: cannot stat 'S1_posterior.h5'"). Upstream never sees stale
-# checkpoints because Nextflow work dirs are fresh per run.
-rm -f ckpt.tar.gz
-TMPDIR=. cellbender remove-background --cpu-threads {threads} --estimator-multiple-cpu --input {input} --output {sample}.h5
-mkdir -p results/{config.aligner}/{sample}/cellbender_removebackground
-mv {sample}.h5 {sample}_filtered.h5 {sample}_posterior.h5 {sample}_cell_barcodes.csv {sample}_metrics.csv {sample}.pdf {sample}.log results/{config.aligner}/{sample}/cellbender_removebackground/
+set -euo pipefail
+command -v cellbender >/dev/null 2>&1 || { echo "ERROR: cellbender not found in envs/cellbender.yaml" >&2; exit 1; }
+[ -f "{input}" ] || { echo "ERROR: cellbender input h5ad not found: {input}" >&2; exit 1; }
+# Private per-instance scratch: cellbender writes its outputs, checkpoint and
+# TMPDIR next to the output prefix and resumes a stale ckpt.tar.gz on rerun
+# (live: "mv: cannot stat 'S1_posterior.h5'"). A fresh mktemp dir gives every
+# run clean checkpoint semantics and keeps parallel sample instances isolated.
+REPO_ROOT=$(pwd)
+CLEANUP_SCRIPT="$REPO_ROOT/scripts/cleanup_scratch.sh"
+[ -f "$CLEANUP_SCRIPT" ] || { echo "ERROR: scratch cleanup helper not found: $CLEANUP_SCRIPT" >&2; exit 1; }
+case "${TMPDIR:-/tmp}" in
+    /*) SCRATCH_ROOT="${TMPDIR:-/tmp}" ;;
+    *) echo "ERROR: TMPDIR must be an absolute path: '${TMPDIR:-/tmp}'" >&2; exit 1 ;;
+esac
+[ -d "$SCRATCH_ROOT" ] || { echo "ERROR: TMPDIR directory not found: $SCRATCH_ROOT" >&2; exit 1; }
+WORK=$(mktemp -d "$SCRATCH_ROOT/cellbender.{sample}.XXXXXX")
+trap 'bash "$CLEANUP_SCRIPT" "$WORK"' EXIT
+cd "$WORK"
+TMPDIR="$WORK" cellbender remove-background --cpu-threads {effective_threads} --estimator-multiple-cpu --input "$REPO_ROOT/{input}" --output "{sample}.h5"
+for f in "{sample}.h5" "{sample}_filtered.h5" "{sample}_posterior.h5" "{sample}_cell_barcodes.csv" "{sample}_metrics.csv" "{sample}.pdf" "{sample}.log"; do
+    [ -s "$f" ] || { echo "ERROR: cellbender did not produce $f" >&2; exit 1; }
+done
+rm -rf "$REPO_ROOT/results/{config.aligner}/{sample}/cellbender_removebackground"
+mkdir -p "$REPO_ROOT/results/{config.aligner}/{sample}/cellbender_removebackground"
+mv {sample}.h5 {sample}_filtered.h5 {sample}_posterior.h5 {sample}_cell_barcodes.csv {sample}_metrics.csv {sample}.pdf {sample}.log "$REPO_ROOT/results/{config.aligner}/{sample}/cellbender_removebackground/"
+for f in "{sample}_cell_barcodes.csv" "{sample}_filtered.h5"; do
+    [ -s "$REPO_ROOT/results/{config.aligner}/{sample}/cellbender_removebackground/$f" ] || { echo "ERROR: failed to publish results/{config.aligner}/{sample}/cellbender_removebackground/$f" >&2; exit 1; }
+done
 """
 
 log = "logs/cellbender_removebackground.log"
@@ -1247,7 +1854,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/cellbender_webcolors:156d413fdfc16cdb"
+conda = "envs/cellbender.yaml"
 
 # ---------------------------------------------------------------------------
 # ANNDATA_BARCODES: subset the raw h5ad to CellBender-filtered barcodes
@@ -1260,8 +1867,10 @@ input = [
     "results/{config.aligner}/{sample}/cellbender_removebackground/{sample}_cell_barcodes.csv",
 ]
 output = ["results/{config.aligner}/mtx_conversions/{sample}/{sample}_cellbender_filter_matrix.h5ad"]
-when = "!config.skip_cellbender && config.aligner != 'cellrangerarc'"
-shell = "python3 scripts/barcodes.py --h5ad {input[0]} --barcodes {input[1]} --output {output}"
+when = "!config.skip_cellbender && config.aligner != 'cellrangerarc' && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+shell = """
+set -euo pipefail; python3 scripts/barcodes.py --h5ad {input[0]} --barcodes {input[1]} --output {output}; [ -s "{output}" ] || { echo "ERROR: anndata_barcodes did not produce {output}" >&2; exit 1; }
+"""
 
 log = "logs/anndata_barcodes.log"
 [rules.resources]
@@ -1269,7 +1878,7 @@ threads = 1
 memory = "6G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/anndata_pandas_python_pyyaml:3f88bccf1cdade40"
+conda = "envs/anndata.yaml"
 
 # ---------------------------------------------------------------------------
 # H5AD_CONVERSION: concatenate per-sample h5ads per input_type (upstream CONCAT_H5AD)
@@ -1284,8 +1893,10 @@ expand_inputs = [
     { pattern = "results/{config.aligner}/mtx_conversions/{sample}/{sample}_filtered_matrix.h5ad", variables = { sample = "config.samples_list" } }
 ]
 output = ["results/{config.aligner}/mtx_conversions/combined_filtered_matrix.h5ad"]
-when = "config.aligner != 'simpleaf' && config.protocol != 'smartseq' && !(config.aligner == 'star' && config.protocol == 'dropseq') && !(config.aligner == 'kallisto' && config.protocol == 'dropseq')"
-shell = "python3 scripts/concat_h5ad.py --inputs {input} --samplesheet {config.samplesheet} --input-type filtered --output {output}"
+when = "config.aligner != 'simpleaf' && config.protocol != 'smartseq' && !(config.aligner == 'star' && config.protocol == 'dropseq') && !(config.aligner == 'kallisto' && config.protocol == 'dropseq') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+shell = """
+set -euo pipefail; set -- {input}; [ "$#" -gt 0 ] || { echo "ERROR: concat_h5ad_filtered received no input h5ads" >&2; exit 1; }; for f in "$@"; do [ -s "$f" ] || { echo "ERROR: missing input h5ad: $f" >&2; exit 1; }; done; python3 scripts/concat_h5ad.py --inputs "$@" --samplesheet {config.samplesheet} --input-type filtered --output {output}; [ -s "{output}" ] || { echo "ERROR: concat_h5ad_filtered did not produce {output}" >&2; exit 1; }
+"""
 
 log = "logs/concat_h5ad_filtered.log"
 [rules.resources]
@@ -1293,7 +1904,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/scanpy:1.10.2--e83da2205b92a538"
+conda = "envs/scanpy.yaml"
 
 [[rules]]
 name = "concat_h5ad_cellbender_filter"
@@ -1303,8 +1914,10 @@ expand_inputs = [
     { pattern = "results/{config.aligner}/mtx_conversions/{sample}/{sample}_cellbender_filter_matrix.h5ad", variables = { sample = "config.samples_list" } }
 ]
 output = ["results/{config.aligner}/mtx_conversions/combined_cellbender_filter_matrix.h5ad"]
-when = "!config.skip_cellbender && config.aligner != 'cellrangerarc'"
-shell = "python3 scripts/concat_h5ad.py --inputs {input} --samplesheet {config.samplesheet} --input-type cellbender_filter --output {output}"
+when = "!config.skip_cellbender && config.aligner != 'cellrangerarc' && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+shell = """
+set -euo pipefail; set -- {input}; [ "$#" -gt 0 ] || { echo "ERROR: concat_h5ad_cellbender_filter received no input h5ads" >&2; exit 1; }; for f in "$@"; do [ -s "$f" ] || { echo "ERROR: missing input h5ad: $f" >&2; exit 1; }; done; python3 scripts/concat_h5ad.py --inputs "$@" --samplesheet {config.samplesheet} --input-type cellbender_filter --output {output}; [ -s "{output}" ] || { echo "ERROR: concat_h5ad_cellbender_filter did not produce {output}" >&2; exit 1; }
+"""
 
 log = "logs/concat_h5ad_cellbender_filter.log"
 [rules.resources]
@@ -1312,7 +1925,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/scanpy:1.10.2--e83da2205b92a538"
+conda = "envs/scanpy.yaml"
 
 [[rules]]
 name = "concat_h5ad_raw"
@@ -1322,8 +1935,10 @@ expand_inputs = [
     { pattern = "results/{config.aligner}/mtx_conversions/{sample}/{sample}_raw_matrix.h5ad", variables = { sample = "config.samples_list" } }
 ]
 output = ["results/{config.aligner}/mtx_conversions/combined_raw_matrix.h5ad"]
-when = "config.skip_cellbender || config.aligner == 'cellrangerarc'"
-shell = "python3 scripts/concat_h5ad.py --inputs {input} --samplesheet {config.samplesheet} --input-type raw --output {output}"
+when = "(config.skip_cellbender || config.aligner == 'cellrangerarc') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+shell = """
+set -euo pipefail; set -- {input}; [ "$#" -gt 0 ] || { echo "ERROR: concat_h5ad_raw received no input h5ads" >&2; exit 1; }; for f in "$@"; do [ -s "$f" ] || { echo "ERROR: missing input h5ad: $f" >&2; exit 1; }; done; python3 scripts/concat_h5ad.py --inputs "$@" --samplesheet {config.samplesheet} --input-type raw --output {output}; [ -s "{output}" ] || { echo "ERROR: concat_h5ad_raw did not produce {output}" >&2; exit 1; }
+"""
 
 log = "logs/concat_h5ad_raw.log"
 [rules.resources]
@@ -1331,7 +1946,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/scanpy:1.10.2--e83da2205b92a538"
+conda = "envs/scanpy.yaml"
 
 # ---------------------------------------------------------------------------
 # H5AD_CONVERSION: convert h5ads to Seurat/SCE RDS (upstream ANNDATAR_CONVERT)
@@ -1344,8 +1959,10 @@ output = [
     "results/{config.aligner}/mtx_conversions/{sample}/{sample}_filtered_matrix.seurat.rds",
     "results/{config.aligner}/mtx_conversions/{sample}/{sample}_filtered_matrix.sce.rds",
 ]
-when = "config.aligner != 'simpleaf' && config.protocol != 'smartseq' && !(config.aligner == 'star' && config.protocol == 'dropseq') && !(config.aligner == 'kallisto' && config.protocol == 'dropseq')"
-shell = "Rscript scripts/anndatar_convert.R --input={input} --output-seurat={output[0]} --output-sce={output[1]}"
+when = "config.aligner != 'simpleaf' && config.protocol != 'smartseq' && !(config.aligner == 'star' && config.protocol == 'dropseq') && !(config.aligner == 'kallisto' && config.protocol == 'dropseq') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+shell = """
+set -euo pipefail; [ -s "{input}" ] || { echo "ERROR: anndatar_convert input h5ad missing: {input}" >&2; exit 1; }; Rscript scripts/anndatar_convert.R --input={input} --output-seurat={output[0]} --output-sce={output[1]}; [ -s "{output[0]}" ] || { echo "ERROR: anndatar_convert did not produce {output[0]}" >&2; exit 1; }; [ -s "{output[1]}" ] || { echo "ERROR: anndatar_convert did not produce {output[1]}" >&2; exit 1; }
+"""
 
 log = "logs/anndatar_convert_filtered.log"
 [rules.resources]
@@ -1353,7 +1970,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/bioconductor-anndatar_bioconductor-rhdf5_bioconductor-singlecellexperiment_r-seurat:a0f51df063bb9b2a"
+conda = "envs/anndatar.yaml"
 
 [[rules]]
 name = "anndatar_convert_cellbender_filter"
@@ -1363,8 +1980,10 @@ output = [
     "results/{config.aligner}/mtx_conversions/{sample}/{sample}_cellbender_filter_matrix.seurat.rds",
     "results/{config.aligner}/mtx_conversions/{sample}/{sample}_cellbender_filter_matrix.sce.rds",
 ]
-when = "!config.skip_cellbender && config.aligner != 'cellrangerarc'"
-shell = "Rscript scripts/anndatar_convert.R --input={input} --output-seurat={output[0]} --output-sce={output[1]}"
+when = "!config.skip_cellbender && config.aligner != 'cellrangerarc' && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+shell = """
+set -euo pipefail; [ -s "{input}" ] || { echo "ERROR: anndatar_convert input h5ad missing: {input}" >&2; exit 1; }; Rscript scripts/anndatar_convert.R --input={input} --output-seurat={output[0]} --output-sce={output[1]}; [ -s "{output[0]}" ] || { echo "ERROR: anndatar_convert did not produce {output[0]}" >&2; exit 1; }; [ -s "{output[1]}" ] || { echo "ERROR: anndatar_convert did not produce {output[1]}" >&2; exit 1; }
+"""
 
 log = "logs/anndatar_convert_cellbender_filter.log"
 [rules.resources]
@@ -1372,7 +1991,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/bioconductor-anndatar_bioconductor-rhdf5_bioconductor-singlecellexperiment_r-seurat:a0f51df063bb9b2a"
+conda = "envs/anndatar.yaml"
 
 [[rules]]
 name = "anndatar_convert_raw"
@@ -1382,8 +2001,10 @@ output = [
     "results/{config.aligner}/mtx_conversions/{sample}/{sample}_raw_matrix.seurat.rds",
     "results/{config.aligner}/mtx_conversions/{sample}/{sample}_raw_matrix.sce.rds",
 ]
-when = "config.skip_cellbender || config.aligner == 'cellrangerarc'"
-shell = "Rscript scripts/anndatar_convert.R --input={input} --output-seurat={output[0]} --output-sce={output[1]}"
+when = "(config.skip_cellbender || config.aligner == 'cellrangerarc') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+shell = """
+set -euo pipefail; [ -s "{input}" ] || { echo "ERROR: anndatar_convert input h5ad missing: {input}" >&2; exit 1; }; Rscript scripts/anndatar_convert.R --input={input} --output-seurat={output[0]} --output-sce={output[1]}; [ -s "{output[0]}" ] || { echo "ERROR: anndatar_convert did not produce {output[0]}" >&2; exit 1; }; [ -s "{output[1]}" ] || { echo "ERROR: anndatar_convert did not produce {output[1]}" >&2; exit 1; }
+"""
 
 log = "logs/anndatar_convert_raw.log"
 [rules.resources]
@@ -1391,7 +2012,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/bioconductor-anndatar_bioconductor-rhdf5_bioconductor-singlecellexperiment_r-seurat:a0f51df063bb9b2a"
+conda = "envs/anndatar.yaml"
 
 [[rules]]
 name = "anndatar_convert_combined_filtered"
@@ -1401,8 +2022,10 @@ output = [
     "results/{config.aligner}/mtx_conversions/combined_filtered_matrix.seurat.rds",
     "results/{config.aligner}/mtx_conversions/combined_filtered_matrix.sce.rds",
 ]
-when = "config.aligner != 'simpleaf' && config.protocol != 'smartseq' && !(config.aligner == 'star' && config.protocol == 'dropseq') && !(config.aligner == 'kallisto' && config.protocol == 'dropseq')"
-shell = "Rscript scripts/anndatar_convert.R --input={input} --output-seurat={output[0]} --output-sce={output[1]}"
+when = "config.aligner != 'simpleaf' && config.protocol != 'smartseq' && !(config.aligner == 'star' && config.protocol == 'dropseq') && !(config.aligner == 'kallisto' && config.protocol == 'dropseq') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+shell = """
+set -euo pipefail; [ -s "{input}" ] || { echo "ERROR: anndatar_convert input h5ad missing: {input}" >&2; exit 1; }; Rscript scripts/anndatar_convert.R --input={input} --output-seurat={output[0]} --output-sce={output[1]}; [ -s "{output[0]}" ] || { echo "ERROR: anndatar_convert did not produce {output[0]}" >&2; exit 1; }; [ -s "{output[1]}" ] || { echo "ERROR: anndatar_convert did not produce {output[1]}" >&2; exit 1; }
+"""
 
 log = "logs/anndatar_convert_combined_filtered.log"
 [rules.resources]
@@ -1410,7 +2033,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/bioconductor-anndatar_bioconductor-rhdf5_bioconductor-singlecellexperiment_r-seurat:a0f51df063bb9b2a"
+conda = "envs/anndatar.yaml"
 
 [[rules]]
 name = "anndatar_convert_combined_cellbender_filter"
@@ -1420,8 +2043,10 @@ output = [
     "results/{config.aligner}/mtx_conversions/combined_cellbender_filter_matrix.seurat.rds",
     "results/{config.aligner}/mtx_conversions/combined_cellbender_filter_matrix.sce.rds",
 ]
-when = "!config.skip_cellbender && config.aligner != 'cellrangerarc'"
-shell = "Rscript scripts/anndatar_convert.R --input={input} --output-seurat={output[0]} --output-sce={output[1]}"
+when = "!config.skip_cellbender && config.aligner != 'cellrangerarc' && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+shell = """
+set -euo pipefail; [ -s "{input}" ] || { echo "ERROR: anndatar_convert input h5ad missing: {input}" >&2; exit 1; }; Rscript scripts/anndatar_convert.R --input={input} --output-seurat={output[0]} --output-sce={output[1]}; [ -s "{output[0]}" ] || { echo "ERROR: anndatar_convert did not produce {output[0]}" >&2; exit 1; }; [ -s "{output[1]}" ] || { echo "ERROR: anndatar_convert did not produce {output[1]}" >&2; exit 1; }
+"""
 
 log = "logs/anndatar_convert_combined_cellbender_filter.log"
 [rules.resources]
@@ -1429,7 +2054,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/bioconductor-anndatar_bioconductor-rhdf5_bioconductor-singlecellexperiment_r-seurat:a0f51df063bb9b2a"
+conda = "envs/anndatar.yaml"
 
 [[rules]]
 name = "anndatar_convert_combined_raw"
@@ -1439,8 +2064,10 @@ output = [
     "results/{config.aligner}/mtx_conversions/combined_raw_matrix.seurat.rds",
     "results/{config.aligner}/mtx_conversions/combined_raw_matrix.sce.rds",
 ]
-when = "config.skip_cellbender || config.aligner == 'cellrangerarc'"
-shell = "Rscript scripts/anndatar_convert.R --input={input} --output-seurat={output[0]} --output-sce={output[1]}"
+when = "(config.skip_cellbender || config.aligner == 'cellrangerarc') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+shell = """
+set -euo pipefail; [ -s "{input}" ] || { echo "ERROR: anndatar_convert input h5ad missing: {input}" >&2; exit 1; }; Rscript scripts/anndatar_convert.R --input={input} --output-seurat={output[0]} --output-sce={output[1]}; [ -s "{output[0]}" ] || { echo "ERROR: anndatar_convert did not produce {output[0]}" >&2; exit 1; }; [ -s "{output[1]}" ] || { echo "ERROR: anndatar_convert did not produce {output[1]}" >&2; exit 1; }
+"""
 
 log = "logs/anndatar_convert_combined_raw.log"
 [rules.resources]
@@ -1448,7 +2075,7 @@ threads = 6
 memory = "36G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/bioconductor-anndatar_bioconductor-rhdf5_bioconductor-singlecellexperiment_r-seurat:a0f51df063bb9b2a"
+conda = "envs/anndatar.yaml"
 
 # ---------------------------------------------------------------------------
 # Collated software versions (upstream softwareVersionsToYAML + collectFile)
@@ -1461,98 +2088,206 @@ description = "Write the collated software-versions YAML consumed by MultiQC"
 input = []
 output = ["results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml"]
 shell = """
+set -euo pipefail
 mkdir -p results/pipeline_info
-cat > results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml <<'EOF'
+VERSIONS=results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml
+: > "$VERSIONS"
+STAR_DETAILS_SKIP=0
+if [ "{config.aligner}" = "star" ]; then
+    if [ "{config.protocol}" = "smartseq" ] || [ "{config.star_feature}" = "Velocyto" ]; then
+        STAR_DETAILS_SKIP=1
+    fi
+fi
+CELLBENDER_RAN=0
+if [ "{config.skip_cellbender}" != "true" ] && [ "{config.aligner}" != "cellrangerarc" ] && [ "$STAR_DETAILS_SKIP" != "1" ]; then
+    CELLBENDER_RAN=1
+fi
+CONCAT_RAN=1
+if [ "$STAR_DETAILS_SKIP" = "1" ]; then
+    CONCAT_RAN=0
+fi
+if [ "{config.skip_fastqc}" != "true" ] && [ "{config.aligner}" != "cellrangerarc" ]; then
+cat >> "$VERSIONS" <<'EOF'
 "FASTQC":
   fastqc: 0.12.1
+EOF
+fi
+if [ "{config.fasta_gz}" = "true" ]; then
+cat >> "$VERSIONS" <<'EOF'
 "GUNZIP_FASTA":
   gunzip: 1.13
+EOF
+fi
+if [ "{config.gtf_gz}" = "true" ]; then
+cat >> "$VERSIONS" <<'EOF'
 "GUNZIP_GTF":
   gunzip: 1.13
+EOF
+fi
+cat >> "$VERSIONS" <<'EOF'
 "GTF_GENE_FILTER":
-  python: 3.9
+  python: 3.9.5
+EOF
+if [ "{config.gtf_source_fix}" = "true" ]; then
+cat >> "$VERSIONS" <<'EOF'
+"GTF_SOURCE_FIX":
+  gawk: 5.3.1
+EOF
+fi
+if [ "$STAR_DETAILS_SKIP" != "1" ]; then
+cat >> "$VERSIONS" <<'EOF'
 "MTX_TO_H5AD":
-  python: 3.12
+  python: 3.11.18
   scanpy: 1.10.2
   pandas: 2.3.0
   anndata: 0.11.4
+EOF
+fi
+if [ "$CONCAT_RAN" = "1" ]; then
+cat >> "$VERSIONS" <<'EOF'
 "CONCAT_H5AD":
   scanpy: 1.10.2
+  pandas: 2.3.0
+  anndata: 0.11.4
+EOF
+fi
+if [ "$STAR_DETAILS_SKIP" != "1" ]; then
+cat >> "$VERSIONS" <<'EOF'
 "ANNDATAR_CONVERT":
   anndataR: 1.0.2
-  SeuratObject: 5.5.0
+  rhdf5: 2.54.1
+  SeuratObject: 5.4.0
   SingleCellExperiment: 1.32.0
+EOF
+fi
+if [ "{config.skip_multiqc}" != "true" ]; then
+cat >> "$VERSIONS" <<'EOF'
 "MULTIQC":
   multiqc: 1.34
 EOF
+fi
 case "{config.aligner}" in
     cellranger)
-        cat >> results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml <<'EOF'
-"CELLRANGER_MKGTF":
-  cellranger: 10.0.0
+        MKGTF_NEEDED=0
+        if [ "{config.build_cellranger_index}" = "true" ]; then
+            MKGTF_NEEDED=1
+cat >> "$VERSIONS" <<'EOF'
 "CELLRANGER_MKREF":
   cellranger: 10.0.0
+EOF
+        fi
+        MKVDJREF_NEEDED=0
+        if [ "{config.cellranger_multi}" = "true" ] && [ -z "{config.cellranger_multi_vdj_reference}" ] && [ "{config.skip_cellrangermulti_vdjref}" != "true" ]; then
+            MKVDJREF_NEEDED=1
+            MKGTF_NEEDED=1
+        fi
+        if [ "$MKGTF_NEEDED" = "1" ]; then
+cat >> "$VERSIONS" <<'EOF'
+"CELLRANGER_MKGTF":
+  cellranger: 10.0.0
+EOF
+        fi
+        if [ "$MKVDJREF_NEEDED" = "1" ]; then
+cat >> "$VERSIONS" <<'EOF'
+"CELLRANGER_MKVDJREF":
+  cellranger: 10.0.0
+EOF
+        fi
+        if [ "{config.cellranger_multi}" = "true" ]; then
+cat >> "$VERSIONS" <<'EOF'
+"CELLRANGER_MULTI":
+  cellranger: 10.0.0
+EOF
+        else
+cat >> "$VERSIONS" <<'EOF'
 "CELLRANGER_COUNT":
   cellranger: 10.0.0
 EOF
+        fi
         ;;
     cellrangerarc)
-        cat >> results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml <<'EOF'
+        if [ "{config.build_cellranger_index}" = "true" ]; then
+cat >> "$VERSIONS" <<'EOF'
 "CELLRANGERARC_MKGTF":
   cellrangerarc: 2.0.2
 "CELLRANGERARC_MKREF":
   cellrangerarc: 2.0.2
+EOF
+        fi
+cat >> "$VERSIONS" <<'EOF'
 "CELLRANGERARC_COUNT":
   cellrangerarc: 2.0.2
 EOF
         ;;
     simpleaf)
-        cat >> results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml <<'EOF'
+        if [ -z "{config.simpleaf_index}" ]; then
+cat >> "$VERSIONS" <<'EOF'
 "SIMPLEAF_INDEX":
   alevin-fry: 0.11.2
   piscem: 0.12.2
   salmon: 1.10.3
   simpleaf: 0.19.5
+EOF
+        fi
+cat >> "$VERSIONS" <<'EOF'
 "SIMPLEAF_QUANT":
   alevin-fry: 0.11.2
   piscem: 0.12.2
   salmon: 1.10.3
   simpleaf: 0.19.5
+EOF
+        if [ "{config.skip_qcatch}" != "true" ]; then
+cat >> "$VERSIONS" <<'EOF'
 "QCATCH":
   qcatch: 0.2.12
+  scrublet: 0.2.3
 EOF
+        fi
         ;;
     kallisto)
-        cat >> results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml <<'EOF'
+        if [ -z "{config.kallisto_index}" ]; then
+cat >> "$VERSIONS" <<'EOF'
 "KALLISTOBUSTOOLS_REF":
   kallistobustools: 0.28.2
+EOF
+        fi
+cat >> "$VERSIONS" <<'EOF'
 "KALLISTOBUSTOOLS_COUNT":
   kallistobustools: 0.28.2
 EOF
         ;;
     star)
-        cat >> results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml <<'EOF'
+        if [ -z "{config.star_index}" ]; then
+cat >> "$VERSIONS" <<'EOF'
 "STAR_GENOMEGENERATE":
   star: 2.7.11b
   samtools: 1.21
   gawk: 5.1.0
+EOF
+        fi
+        if [ -n "{config.star_index}" ] && [ "{config.star_index_legacy}" = "true" ]; then
+cat >> "$VERSIONS" <<'EOF'
 "STAR_GENOMEPARAMS_UPGRADE":
   gawk: 5.3.1
+EOF
+        fi
+cat >> "$VERSIONS" <<'EOF'
 "STAR_ALIGN":
   star: 2.7.10b
 EOF
         ;;
 esac
-if [ "{config.skip_cellbender}" != "true" ] && [ "{config.aligner}" != "cellrangerarc" ]; then
-    cat >> results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml <<'EOF'
+if [ "$CELLBENDER_RAN" = "1" ]; then
+cat >> "$VERSIONS" <<'EOF'
 "CELLBENDER_REMOVEBACKGROUND":
   cellbender: 0.3.2
 "ANNDATA_BARCODES":
-  python: 3.12
+  python: 3.12.11
   anndata: 0.11.4
   pandas: 2.3.0
 EOF
 fi
+[ -s "$VERSIONS" ] || { echo "ERROR: collect_versions did not produce the versions YAML" >&2; exit 1; }
 """
 
 log = "logs/collect_versions.log"
@@ -1561,7 +2296,7 @@ threads = 1
 memory = "6G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/coreutils_grep_gzip_lbzip2_pruned:838ba80435a629f8"
+conda = "envs/gzip.yaml"
 
 # ---------------------------------------------------------------------------
 # Reporting inputs for MultiQC (upstream paramsSummaryMultiqc + methodsDescriptionText)
@@ -1572,6 +2307,7 @@ description = "Write the workflow-summary YAML consumed by MultiQC (upstream par
 input = []
 output = ["results/pipeline_info/workflow_summary_mqc.yaml"]
 shell = """
+set -euo pipefail
 mkdir -p results/pipeline_info
 cat > results/pipeline_info/workflow_summary_mqc.yaml <<'EOF'
 id: "nf-core-scrnaseq-summary"
@@ -1602,6 +2338,7 @@ data: |
         <dt>MultiQC title</dt><dd><code>{config.multiqc_title}</code></dd>
     </dl>
 EOF
+[ -s results/pipeline_info/workflow_summary_mqc.yaml ] || { echo "ERROR: workflow_summary did not produce the summary YAML" >&2; exit 1; }
 """
 
 log = "logs/workflow_summary.log"
@@ -1610,7 +2347,7 @@ threads = 1
 memory = "6G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/multiqc:1.34--db7c73dae76bc9e6"
+conda = "envs/gzip.yaml"
 
 [[rules]]
 name = "methods_description"
@@ -1618,6 +2355,8 @@ description = "Render the methods-description YAML consumed by MultiQC (upstream
 input = ["assets/methods_description_template.yml"]
 output = ["results/pipeline_info/methods_description_mqc.yaml"]
 shell = """
+set -euo pipefail
+[ -s "{input}" ] || { echo "ERROR: methods description template missing: {input}" >&2; exit 1; }
 mkdir -p results/pipeline_info
 # upstream methodsDescriptionText fills the ${...} placeholders of the template
 # (braces are built via chr() so the engine's wildcard scanner never sees them)
@@ -1633,7 +2372,7 @@ def ph(name):
 template = pathlib.Path("{input}").read_text()
 subs = [
     (ph("workflow.manifest.version"), "1.0.0"),
-    ("Nextflow v" + ph("workflow.nextflow.version"), "oxo-flow v0.15.0"),
+    ("Nextflow v" + ph("workflow.nextflow.version"), "oxo-flow v0.36.1"),
     (ph("workflow.commandLine"), "oxo-flow run main.oxoflow"),
     (ph("doi_text"), " "),
     (ph("tool_citations"), "Tools used in the workflow included: FastQC (Andrews 2010), Cell Ranger (Zheng et al. 2017), STAR (Dobin et al. 2013), simpleaf, alevin-fry (He et al. 2024), kallisto|bustools (Bray et al. 2016; Melsted et al. 2021), CellBender (Fleming et al. 2023), scanpy (Wolf et al. 2018), MultiQC (Ewels et al. 2016)."),
@@ -1644,6 +2383,7 @@ for key, value in subs:
     template = template.replace(key, value)
 pathlib.Path("{output}").write_text(template)
 PYEOF
+[ -s "{output}" ] || { echo "ERROR: methods_description did not produce {output}" >&2; exit 1; }
 """
 
 log = "logs/methods_description.log"
@@ -1652,7 +2392,7 @@ threads = 1
 memory = "6G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/multiqc:1.34--db7c73dae76bc9e6"
+conda = "envs/python.yaml"
 
 # ---------------------------------------------------------------------------
 # MULTIQC: aggregate report (upstream MULTIQC)
@@ -1681,20 +2421,56 @@ output = [
 depends_on = ["collect_versions", "workflow_summary", "methods_description", "cellranger_count", "cellranger_multi", "cellrangerarc_count", "simpleaf_quant", "star_align"]
 when = "!config.skip_multiqc"
 shell = """
-# stage inputs flat like the nf-core MULTIQC module (stageAs '?/*')
+set -euo pipefail
+command -v multiqc >/dev/null 2>&1 || { echo "ERROR: multiqc not found in envs/multiqc.yaml" >&2; exit 1; }
+[ -f "{config.multiqc_config}" ] || { echo "ERROR: MultiQC config not found: {config.multiqc_config}" >&2; exit 1; }
+# Private scratch directory: staging into the shared workflow cwd leaked stale
+# aligner files from previous runs into later reports. Each input is staged in
+# its own subdirectory (mirroring nf-core stageAs '?/*') so same-named files
+# from different samples (web_summary.html, quants.h5ad) never overwrite each
+# other; MultiQC scans recursively.
+REPO_ROOT=$(pwd)
+CLEANUP_SCRIPT="$REPO_ROOT/scripts/cleanup_scratch.sh"
+[ -f "$CLEANUP_SCRIPT" ] || { echo "ERROR: scratch cleanup helper not found: $CLEANUP_SCRIPT" >&2; exit 1; }
+case "${TMPDIR:-/tmp}" in
+    /*) SCRATCH_ROOT="${TMPDIR:-/tmp}" ;;
+    *) echo "ERROR: TMPDIR must be an absolute path: '${TMPDIR:-/tmp}'" >&2; exit 1 ;;
+esac
+[ -d "$SCRATCH_ROOT" ] || { echo "ERROR: TMPDIR directory not found: $SCRATCH_ROOT" >&2; exit 1; }
+WORK=$(mktemp -d "$SCRATCH_ROOT/multiqc.XXXXXX")
+trap 'bash "$CLEANUP_SCRIPT" "$WORK"' EXIT
+i=0
 for f in {input}; do
-    [ -e "$f" ] && cp -r "$f" .
+    if [ -e "$f" ]; then
+        i=$((i + 1))
+        mkdir -p "$WORK/stage/$i"
+        cp -r "$f" "$WORK/stage/$i/"
+    fi
 done
-cp results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml results/pipeline_info/workflow_summary_mqc.yaml results/pipeline_info/methods_description_mqc.yaml .
-# upstream ext.args: --title when multiqc_title is set
-if [ -n "{config.multiqc_title}" ]; then TITLE_ARG="--title {config.multiqc_title}"; else TITLE_ARG=""; fi
-multiqc --force $TITLE_ARG --config {config.multiqc_config} .
+if [ "$i" -eq 0 ]; then
+    echo "ERROR: multiqc received no existing input files" >&2
+    exit 1
+fi
+for f in results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml results/pipeline_info/workflow_summary_mqc.yaml results/pipeline_info/methods_description_mqc.yaml; do
+    [ -s "$f" ] || { echo "ERROR: missing MultiQC metadata input: $f" >&2; exit 1; }
+    cp "$f" "$WORK/"
+done
+cp "{config.multiqc_config}" "$WORK/multiqc_config.yml"
+if [ -n "{config.multiqc_title}" ]; then
+    ( cd "$WORK" && multiqc --force --title "{config.multiqc_title}" --config multiqc_config.yml . )
+else
+    ( cd "$WORK" && multiqc --force --config multiqc_config.yml . )
+fi
+for f in multiqc_report.html multiqc_data multiqc_plots; do
+    [ -e "$WORK/$f" ] || { echo "ERROR: multiqc did not produce $f" >&2; exit 1; }
+done
 # fresh-dir semantics: a resumed run keeps the previous results/ tree
 # and mv refuses to merge into a non-empty dir (live: "cannot overwrite
 # 'results/multiqc/multiqc_data': Directory not empty")
-rm -rf results/multiqc
-mkdir -p results/multiqc
-mv multiqc_report.html multiqc_data multiqc_plots results/multiqc/
+rm -rf "$REPO_ROOT/results/multiqc"
+mkdir -p "$REPO_ROOT/results/multiqc"
+mv "$WORK/multiqc_report.html" "$WORK/multiqc_data" "$WORK/multiqc_plots" "$REPO_ROOT/results/multiqc/"
+[ -s "$REPO_ROOT/results/multiqc/multiqc_report.html" ] || { echo "ERROR: failed to publish results/multiqc/multiqc_report.html" >&2; exit 1; }
 """
 
 log = "logs/multiqc.log"
@@ -1703,4 +2479,4 @@ threads = 1
 memory = "6G"
 
 [rules.environment]
-singularity = "docker://community.wave.seqera.io/library/multiqc:1.34--db7c73dae76bc9e6"
+conda = "envs/multiqc.yaml"

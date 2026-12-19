@@ -1,6 +1,42 @@
+# Python stdlib helper environment (GTF_GENE_FILTER upstream pins
+# conda-forge::python=3.9.5; the port-added methods_description renderer uses
+# the same interpreter). Scripts are invoked from the repository tree, not
+# installed into the prefix; the helper-bundle hash below invalidates the
+# content-addressed env key when either helper changes and is verified by
+# test/env_audit.py.
+# Full transitive closure: every resolved package from the linux-64
+# solve is pinned (channel::name=version=build), not just top-level inputs;
+# verified by test/env_audit.py (exact-pin audit).
+# helper-bundle-sha256: 207d92276f243654a7b58521958f92310949541807c80bbe36e51eecaa5707ce
 name: python39
 channels:
   - conda-forge
   - bioconda
 dependencies:
-  - conda-forge::python=3.9
+  - conda-forge::_openmp_mutex=4.5=20_gnu
+  - conda-forge::ca-certificates=2026.11.20=hbd8a1cb_0
+  - conda-forge::ld_impl_linux-64=2.46.1=bootstrap_ha15bf96_3
+  - conda-forge::libffi=3.3=h58526e2_2
+  - conda-forge::libgcc=16.2.0=ha9f2e26_8
+  - conda-forge::libgcc-ng=16.2.0=h69a702a_8
+  - conda-forge::libgomp=16.2.0=he0feb66_8
+  - conda-forge::liblzma=5.8.5=h7cc23a3_0
+  - conda-forge::liblzma-devel=5.8.5=h7cc23a3_0
+  - conda-forge::libsqlite=3.46.0=hde9e2c9_0
+  - conda-forge::libstdcxx=16.2.0=h934c35e_8
+  - conda-forge::libstdcxx-ng=16.2.0=hdf11a46_8
+  - conda-forge::libzlib=1.2.13=h4ab18f5_6
+  - conda-forge::ncurses=6.6=hdb14827_1
+  - conda-forge::openssl=1.1.1w=hd590300_0
+  - conda-forge::pip=25.2=pyh8b19718_0
+  - conda-forge::python=3.9.5=h49503c6_0_cpython
+  - conda-forge::readline=8.3=h45f7bd0_2
+  - conda-forge::setuptools=80.9.0=pyhff2d567_0
+  - conda-forge::sqlite=3.46.0=h6d4b2fc_0
+  - conda-forge::tk=8.6.13=noxft_h4845f30_101
+  - conda-forge::tzdata=2026e=h5d301ff_0
+  - conda-forge::wheel=0.45.1=pyhd8ed1ab_1
+  - conda-forge::xz=5.8.5=h82af818_0
+  - conda-forge::xz-gpl-tools=5.8.5=h82af818_0
+  - conda-forge::xz-tools=5.8.5=h7cc23a3_0
+  - conda-forge::zlib=1.2.13=h4ab18f5_6

@@ -2,7 +2,7 @@
   "name": "oxo-flow-scrnaseq",
   "title": "Single-cell RNA-seq: alignment, quantification and QC",
   "origin": "port",
-  "rating": "live-verified",
+  "rating": "dry-run-verified",
   "engine": "nextflow",
   "source": {
     "repo": "nf-core/scrnaseq",
@@ -12,7 +12,7 @@
     "license": "MIT"
   },
   "created": "2026-08-15",
-  "updated": "2026-08-28",
+  "updated": "2026-12-19",
   "domain": "single-cell",
   "tags": [
     "single-cell",
@@ -98,20 +98,22 @@
     "rhdf5",
     "gzip",
     "gawk",
-    "python"
+    "python",
+    "scrublet"
   ],
-  "description": "Single-cell RNA-seq analysis from raw FASTQ reads to a final MultiQC report, on all six upstream aligner branches of nf-core/scrnaseq 4.2.0: cellranger (default, count or multi with per-modality GEX/VDJ/Ab/BEAM/CRISPR/CMO via the metadata table), simpleaf (upstream default; index + quant + optional QCatch), kallisto/bustools (standard/lamanno/nac), STARsolo (incl. legacy iGenomes index upgrade), and cellrangerarc multiome ATAC+GEX. Shared downstream path: FastQC, mtx→h5ad conversion per aligner, CellBender ambient-RNA background removal (skipped for cellrangerarc, like upstream), sample-wise h5ad concatenation, optional Seurat/SingleCellExperiment export, workflow summary + methods description, MultiQC.",
+  "description": "Single-cell RNA-seq analysis from raw FASTQ reads to a final MultiQC report, on all six upstream aligner branches of nf-core/scrnaseq 4.2.0: simpleaf (default, matching upstream; index + quant + optional QCatch), kallisto/bustools (standard/lamanno/nac), STARsolo (incl. legacy iGenomes index upgrade), and the proprietary cellranger (count, or multi with per-modality GEX/VDJ/Ab/CRISPR/CMO via the metadata table; BEAM fails closed because upstream does not implement it) and cellrangerarc (multiome ATAC+GEX) branches, which fail fast with a clear diagnostic unless a licensed 10x Genomics binary is on PATH. All rules run from pinned content-addressed conda environments under envs/ (full transitive closure pinned, no Docker/Singularity). Shared downstream path: FastQC, mtx→h5ad conversion per aligner, CellBender ambient-RNA background removal (skipped for cellrangerarc, like upstream), sample-wise h5ad concatenation, optional Seurat/SingleCellExperiment export, workflow summary + methods description, MultiQC.",
   "installation": {
-    "engine": "oxo-flow >= 0.13.1 ({effective_threads}/{effective_memory_mb} sizing, shipped in 0.13.1); cellranger_multi=true additionally requires >= 0.17.0 (per-sample {meta.*} metadata placeholders)",
-    "toolchain": "containers (Docker/Singularity) — pinned images; conda alternatives in envs/ for non-Cell-Ranger rules (Cell Ranger rules are docker-only)",
+    "engine": "oxo-flow >= 0.36.1 (conda environments, when-gated prebuilt-index handling and per-sample metadata placeholders; cellranger_multi metadata binding needs >= 0.17.0)",
+    "toolchain": "conda environments — 15 content-addressed, exactly pinned specs in envs/ with the full transitive closure pinned per package (channel::name=version=build from the linux-64 solve; helper-bundle hashes embedded); no container backend required. Cell Ranger and cellranger-arc rules require proprietary licensed 10x binaries and fail fast with a diagnostic when absent (they are not conda packages and are not verified on a conda-only host).",
     "requirements": [
-      "reference genome FASTA, optionally gzipped (config.fasta, default refs/refdata.fa.gz)",
+      "reference genome FASTA, optionally gzipped (config.fasta, default refs/refdata.fa.gz; shipped synthetic fixture padded to 52 kb)",
+      "default aligner is simpleaf with protocol 10XV2 matching the shipped 10x v2 fixtures; other aligners via --arg aligner=... --arg protocol=...",
       "gene-annotation GTF, optionally gzipped (config.gtf, default refs/refdata.gtf.gz)",
       "raw FASTQ pair per sample: raw/<sample>_R1.fastq.gz and raw/<sample>_R2.fastq.gz (one pair per sample); for aligner=cellrangerarc five pre-named files per sample: raw/<sample>_{gex,atac}_S1_L001_R{1,2,3}_001.fastq.gz",
       "for cellranger_multi=true only: per-modality FASTQ pairs (vdj/ab/beam/crispr/cmo) listed in refs/cellranger_multi_metadata.tsv (GEX always comes from raw/<sample>_R{1,2}.fastq.gz); empty cell = modality absent; plus optional cellranger_multi_gex_reference / cellranger_multi_vdj_reference / cellranger_multi_fb_reference / cellranger_multi_barcodes (upstream --cellranger_index / --cellranger_vdj_index / --fb_reference / --cellranger_multi_barcodes)",
       "barcode whitelist per protocol for simpleaf/star (config.whitelist; the four upstream whitelists ship under assets/whitelist/)",
       "samplesheet.csv with columns sample,fastq_1,fastq_2,protocol,expected_cells (used by the combined-h5ad step)",
-      "compute: up to 12 CPUs / 72 GB per rule (index builds and alignments); 6 CPUs / 36 GB for h5ad conversion, CellBender and concat rules; concurrent per-sample rules scale with -j",
+      "compute: up to 12 CPUs / 72 GB per rule (index builds and alignments); 6 CPUs / 36 GB for h5ad conversion, CellBender and concat rules; tool-facing flags use effective_threads/effective_memory_mb; concurrent per-sample rules scale with -j",
       "optional pre-built indexes to skip building: cellranger (build_cellranger_index=false + transcriptome), simpleaf_index, kallisto_index (+ txp2gene), star_index, cellrangerarc_reference"
     ]
   },

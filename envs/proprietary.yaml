@@ -1,0 +1,57 @@
+# Shell-utility environment for the proprietary Cell Ranger branches.
+#
+# Cell Ranger (10.0.0) and cellranger-arc (2.0.2) are commercial 10x Genomics
+# products distributed under a license; neither has a conda-forge/bioconda
+# package and the upstream nf-core modules explicitly refuse the conda/mamba
+# profiles. There is no legitimate repo-local installer for them.
+#
+# This environment therefore does NOT pretend to provide Cell Ranger. It only
+# supplies the pinned utilities the rule shells use before/after the tool
+# invocation (coreutils, gawk, python for the cellranger-arc mkref config).
+# Every Cell Ranger rule begins with a fail-fast guard that requires a
+# licensed `cellranger` / `cellranger-arc` binary on PATH and exits nonzero
+# with a clear diagnostic otherwise. Such branches are never counted as
+# verified on a conda-only host.
+# Full transitive closure: every resolved package from the linux-64
+# solve is pinned (channel::name=version=build), not just top-level inputs;
+# verified by test/env_audit.py (exact-pin audit).
+# helper-bundle-sha256: 720f45dbb214e5dfc5845180d573dd2691ce679e2b95f31bbb3655e10639b3fe
+name: proprietary
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - conda-forge::_openmp_mutex=4.5=20_gnu
+  - conda-forge::ca-certificates=2026.11.20=hbd8a1cb_0
+  - conda-forge::coreutils=9.5=hd590300_0
+  - conda-forge::gawk=5.3.1=hcd3d067_0
+  - conda-forge::gmp=6.3.0=hfd2156b_3
+  - conda-forge::ld_impl_linux-64=2.46.1=bootstrap_ha15bf96_3
+  - conda-forge::libasprintf=0.25.1=h0e23cf9_2
+  - conda-forge::libffi=3.3=h58526e2_2
+  - conda-forge::libgcc=16.2.0=ha9f2e26_8
+  - conda-forge::libgcc-ng=16.2.0=h69a702a_8
+  - conda-forge::libgettextpo=0.25.1=h0e23cf9_2
+  - conda-forge::libgomp=16.2.0=he0feb66_8
+  - conda-forge::libiconv=1.18=h0cb94f2_3
+  - conda-forge::liblzma=5.8.5=h7cc23a3_0
+  - conda-forge::liblzma-devel=5.8.5=h7cc23a3_0
+  - conda-forge::libsqlite=3.46.0=hde9e2c9_0
+  - conda-forge::libstdcxx=16.2.0=h934c35e_8
+  - conda-forge::libstdcxx-ng=16.2.0=hdf11a46_8
+  - conda-forge::libzlib=1.2.13=h4ab18f5_6
+  - conda-forge::mpfr=4.2.2=ha2cb11d_1
+  - conda-forge::ncurses=6.6=hdb14827_1
+  - conda-forge::openssl=1.1.1w=hd590300_0
+  - conda-forge::pip=25.2=pyh8b19718_0
+  - conda-forge::python=3.9.5=h49503c6_0_cpython
+  - conda-forge::readline=8.3=h45f7bd0_2
+  - conda-forge::setuptools=80.9.0=pyhff2d567_0
+  - conda-forge::sqlite=3.46.0=h6d4b2fc_0
+  - conda-forge::tk=8.6.13=noxft_h4845f30_101
+  - conda-forge::tzdata=2026e=h5d301ff_0
+  - conda-forge::wheel=0.45.1=pyhd8ed1ab_1
+  - conda-forge::xz=5.8.5=h82af818_0
+  - conda-forge::xz-gpl-tools=5.8.5=h82af818_0
+  - conda-forge::xz-tools=5.8.5=h7cc23a3_0
+  - conda-forge::zlib=1.2.13=h4ab18f5_6
