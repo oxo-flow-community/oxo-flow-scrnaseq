@@ -1,0 +1,27 @@
+# QCatch 0.2.12 environment.
+# The upstream nf-core module installs qcatch==0.2.12 with pip on python 3.14.6
+# in the pip_qcatch image. Bioconda ships the same qcatch 0.2.12 as a noarch
+# package pinned to the recipe's tested closure (python 3.12.9, scanpy 1.10.4,
+# python-igraph 0.11.8, numpy 2.1.3, pandas 2.2.3, scipy 1.15.2, plotly 6.0.0,
+# beautifulsoup4 4.13.3, pyroe 0.9.0); the direct closure is pinned explicitly
+# below so env-prebuild refuses drift and the pin audit covers every line.
+# The bioconda recipe omits its own PyPI `scanpy[scrublet]` extra, which the
+# --remove_doublets branch calls via sc.pp.scrublet; scrublet=0.2.3 (bioconda
+# noarch) is added explicitly so that gated branch has the real tool.
+name: qcatch
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - bioconda::qcatch=0.2.12
+  - bioconda::scrublet=0.2.3
+  - conda-forge::beautifulsoup4=4.13.3
+  - conda-forge::numpy=2.1.3
+  - conda-forge::pandas=2.2.3
+  - conda-forge::plotly=6.0.0
+  - bioconda::pyroe=0.9.0
+  - conda-forge::python=3.12.9
+  - conda-forge::python-igraph=0.11.8
+  - conda-forge::requests=2.34.2
+  - conda-forge::scanpy=1.10.4
+  - conda-forge::scipy=1.15.2

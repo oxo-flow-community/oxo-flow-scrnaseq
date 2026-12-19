@@ -1,7 +1,23 @@
+# Upstream nf-core/scrnaseq 4.2.0 CELLBENDER_REMOVEBACKGROUND environment.yml
+# (bioconda::cellbender=0.3.2 + conda-forge::webcolors=1.13), with the
+# recipe-tested python 3.7 closure pinned explicitly so env-prebuild cannot
+# drift onto an incompatible numpy/pytorch stack. CellBender 0.3.2's conda
+# package is the real Broad Institute implementation with a `cellbender`
+# console entry point (cellbender.base_cli:main), not a wrapper.
 name: cellbender
 channels:
   - conda-forge
   - bioconda
 dependencies:
   - bioconda::cellbender=0.3.2
+  - conda-forge::matplotlib-base=3.5.3
+  - conda-forge::nbconvert=6.5.3
+  - conda-forge::notebook=6.5.7
+  - conda-forge::numpy=1.21.6
+  - conda-forge::pandas=1.3.5
+  - conda-forge::pyro-ppl=1.8.6
+  - conda-forge::pytables=3.7.0
+  - conda-forge::python=3.7.12
+  - conda-forge::pytorch=1.12.1
+  - conda-forge::scipy=1.7.3
   - conda-forge::webcolors=1.13

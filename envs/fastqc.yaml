@@ -1,3 +1,4 @@
+# Upstream nf-core/scrnaseq 4.2.0 FASTQC module environment.yml.
 name: fastqc
 channels:
   - conda-forge

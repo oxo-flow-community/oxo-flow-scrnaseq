@@ -1,3 +1,9 @@
+# Upstream nf-core/scrnaseq 4.2.0 ANNDATAR_CONVERT module environment.yml
+# (bioconductor-anndatar 1.0.2 / rhdf5 2.54.1 / SingleCellExperiment 1.32.0 /
+# r-seurat 5.5.0) with the Bioconductor r45 R stack pinned explicitly.
+# SeuratObject resolves to 5.4.0 on conda-forge (5.5.0 is not published there);
+# collect_versions and README record the actual 5.4.0 version.
+# helper-bundle-sha256: b97231fe3be5c70466d7ec6426c2c62c6d7b223de20c9ce1ee67e9cdef8f7b49
 name: anndatar
 channels:
   - conda-forge
@@ -6,4 +12,7 @@ dependencies:
   - bioconda::bioconductor-anndatar=1.0.2
   - bioconda::bioconductor-rhdf5=2.54.1
   - bioconda::bioconductor-singlecellexperiment=1.32.0
+  - conda-forge::r-base=4.5.2
+  - conda-forge::r-reticulate=1.47.0
   - conda-forge::r-seurat=5.5.0
+  - conda-forge::r-seuratobject=5.4.0

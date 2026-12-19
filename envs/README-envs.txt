@@ -1,9 +1,73 @@
-The workflow in main.oxoflow uses the exact upstream container images (docker = the
-nf-core module container strings). The *.yaml files here are conda alternatives for
-local runs without docker. Rules running cellranger (cellranger_mkgtf, cellranger_mkref,
-cellranger_count) are docker-only: the upstream nf-core modules explicitly refuse the
-conda/mamba profiles, so no conda env is shipped for cellranger.
+Tool delivery for oxo-flow-scrnaseq
+====================================
 
-python-igraph and leidenalg (scanpy.yaml) are not pinned upstream
-("conda-forge::python-igraph conda-forge::leidenalg"); they were resolved at port time
-(2026-08-15) to the conda-forge releases current for scanpy 1.10.2.
+Every rule in main.oxoflow declares one pinned conda environment under envs/
+(no docker/singularity directives). oxo-flow content-addresses each spec as
+<name>-<sha256(spec)[:8]>, so editing a spec creates a new environment key.
+
+Environment map (15 specs, all referenced by rules; every spec solved for
+linux-64 with conda 24.9.1/libmamba and CONDA_OVERRIDE_GLIBC=2.28):
+
+  fastqc.yaml              fastqc                      fastqc rule
+  gzip.yaml                coreutils/grep/gzip/...     gunzip_fasta, gunzip_gtf,
+                           (upstream GUNZIP env)       collect_versions, workflow_summary
+  python.yaml              python 3.9.5                gtf_gene_filter, methods_description
+  gawk.yaml                gawk 5.3.1                  gtf_source_fix, star_genomeparams_upgrade
+  proprietary.yaml         coreutils+gawk+python       all 8 Cell Ranger / cellranger-arc rules
+  simpleaf.yaml            simpleaf/alevin-fry/         simpleaf_index, simpleaf_quant
+                           piscem/salmon
+  qcatch.yaml              qcatch 0.2.12 + scrublet    qcatch
+                           0.2.3 + pinned bioconda
+                           recipe closure
+  kb-python.yaml           kb-python 0.28.2 (build     kallistobustools_ref_standard,
+                           _2 bundles kallisto +       kallistobustools_ref_velocity,
+                           bustools binaries) +        kallistobustools_count
+                           pinned Python closure
+  star_genomegenerate.yaml htslib/samtools/star/gawk    star_genomegenerate
+  star_align.yaml          star 2.7.10b + coreutils/gzip star_align
+  scanpy.yaml              scanpy 1.10.2 + python       9 mtx_to_h5ad_* + 3 concat_h5ad_*
+                           3.11.18, anndata 0.11.4,     rules
+                           pandas 2.3.0, igraph 0.10.8,
+                           leidenalg 0.9.1
+  anndata.yaml             anndata 0.11.4, pandas       anndata_barcodes
+                           2.3.0, python 3.12.11,
+                           pyyaml 6.0.2
+  cellbender.yaml          cellbender 0.3.2 + python    cellbender_removebackground
+                           3.7.12 torch closure
+  anndatar.yaml            anndataR 1.0.2, rhdf5        6 anndatar_convert_* rules
+                           2.54.1, SingleCellExperiment
+                           1.32.0, Seurat 5.5.0,
+                           SeuratObject 5.4.0, R 4.5.2
+  multiqc.yaml             multiqc 1.34                multiqc
+
+Proprietary boundary
+--------------------
+Cell Ranger (10.0.0) and cellranger-arc (2.0.2) are commercial 10x Genomics
+products with no conda-forge/bioconda package; the upstream nf-core modules
+explicitly refuse the conda/mamba profiles. There is no legitimate
+repo-local installer. envs/proprietary.yaml therefore supplies only the
+pinned shell utilities used by those rule shells (coreutils, gawk, python)
+and every one of the eight rules starts with a fail-fast guard that requires
+a licensed `cellranger` / `cellranger-arc` executable on PATH and exits
+nonzero with a diagnostic otherwise. These branches are never marked
+verified on a conda-only host and produce no placeholder outputs.
+
+Notes
+-----
+- Upstream container images were decomposed from the nf-core module
+  environment.yml files (or the module's conda directive for star_align and
+  mtx_to_h5ad/concat_h5ad).
+- QCatch uses the bioconda noarch qcatch=0.2.12 package (the upstream module
+  pip-installs the same version) with its recipe closure pinned explicitly;
+  scrublet=0.2.3 is added because the recipe omits qcatch's PyPI
+  scanpy[scrublet] extra used by --remove_doublets.
+- kb-python build pyhdfd78af_2 is pinned because it bundles the platform
+  kallisto/bustools binaries inside kb_python/bins and intentionally drops the
+  external kallisto/bustools dependencies of build 0.
+- SeuratObject resolves to 5.4.0 on conda-forge (5.5.0 is not published);
+  collect_versions records the actual 5.4.0.
+- Helper-bundle hashes: env specs that back rules invoking repo-local helper
+  files (python, scanpy, anndata, anndatar, multiqc) embed
+  `# helper-bundle-sha256: <sha256>` over those files so helper edits change
+  the content-addressed env key. test/env_audit.py verifies each hash and
+  fails if a helper is edited without updating the spec.

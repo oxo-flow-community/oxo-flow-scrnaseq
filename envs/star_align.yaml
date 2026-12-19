@@ -1,0 +1,11 @@
+# Upstream nf-core/scrnaseq 4.2.0 STAR_ALIGN conda pin (bioconda::star=2.7.10b),
+# plus the gzip/coreutils utilities the upstream star container provides and
+# the rule shell uses to decompress the whitelist and gzip Solo.out tables.
+name: star_align
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - bioconda::star=2.7.10b
+  - conda-forge::coreutils=9.5
+  - conda-forge::gzip=1.13

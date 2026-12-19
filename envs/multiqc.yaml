@@ -1,3 +1,5 @@
+# Upstream nf-core/scrnaseq 4.2.0 MULTIQC module environment.yml.
+# helper-bundle-sha256: 4dc9771ffffc79db6e6854f15d589f340eb5f51acd3cde5abacb872e107cd951
 name: multiqc
 channels:
   - conda-forge

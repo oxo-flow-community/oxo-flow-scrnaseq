@@ -1,0 +1,22 @@
+# Shell-utility environment for the proprietary Cell Ranger branches.
+#
+# Cell Ranger (10.0.0) and cellranger-arc (2.0.2) are commercial 10x Genomics
+# products distributed under a license; neither has a conda-forge/bioconda
+# package and the upstream nf-core modules explicitly refuse the conda/mamba
+# profiles. There is no legitimate repo-local installer for them.
+#
+# This environment therefore does NOT pretend to provide Cell Ranger. It only
+# supplies the pinned utilities the rule shells use before/after the tool
+# invocation (coreutils, gawk, python for the cellranger-arc mkref config).
+# Every Cell Ranger rule begins with a fail-fast guard that requires a
+# licensed `cellranger` / `cellranger-arc` binary on PATH and exits nonzero
+# with a clear diagnostic otherwise. Such branches are never counted as
+# verified on a conda-only host.
+name: proprietary
+channels:
+  - conda-forge
+  - bioconda
+dependencies:
+  - conda-forge::coreutils=9.5
+  - conda-forge::gawk=5.3.1
+  - conda-forge::python=3.9.5

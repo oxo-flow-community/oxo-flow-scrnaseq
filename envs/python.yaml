@@ -1,6 +1,13 @@
+# Python stdlib helper environment (GTF_GENE_FILTER upstream pins
+# conda-forge::python=3.9.5; the port-added methods_description renderer uses
+# the same interpreter). Scripts are invoked from the repository tree, not
+# installed into the prefix; the helper-bundle hash below invalidates the
+# content-addressed env key when either helper changes and is verified by
+# test/env_audit.py.
+# helper-bundle-sha256: 207d92276f243654a7b58521958f92310949541807c80bbe36e51eecaa5707ce
 name: python39
 channels:
   - conda-forge
   - bioconda
 dependencies:
-  - conda-forge::python=3.9
+  - conda-forge::python=3.9.5

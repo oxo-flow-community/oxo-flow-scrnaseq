@@ -1,3 +1,5 @@
+# Upstream nf-core/scrnaseq 4.2.0 ANNDATA_BARCODES module environment.yml.
+# helper-bundle-sha256: 9a92b18c484f9e70a671266d00a77c3d18d9ac72fb46226a084ad181fa531439
 name: anndata
 channels:
   - conda-forge

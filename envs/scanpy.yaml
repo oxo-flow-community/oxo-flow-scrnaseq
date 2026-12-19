@@ -1,10 +1,18 @@
+# scanpy/anndata environment for MTX_TO_H5AD and CONCAT_H5AD.
+# Upstream conda string: conda-forge::scanpy==1.10.2 conda-forge::python-igraph
+# conda-forge::leidenalg. python-igraph/leidenalg are pinned to a solver-tested
+# pair (leidenalg 0.9.1 requires igraph >=0.10.2,<0.11; python-igraph 1.0.0
+# requires igraph >=1.0 and cannot co-resolve). python 3.11.18 is the explicit
+# solve; anndata 0.11.4 / pandas 2.3.0 match the versions reported by
+# collect_versions and the anndata env.
+# helper-bundle-sha256: c0827f10089ed42e1c403ec7c8037b81db220ad5476746584295566635f42ab7
 name: scanpy
 channels:
   - conda-forge
 dependencies:
   - conda-forge::scanpy=1.10.2
-  # conda-solver constraint: leidenalg 0.9.1 requires igraph >=0.10.2,<0.11.0a0,
-  # so python-igraph must stay on the 0.10 line; python-igraph 1.0.0 requires
-  # igraph >=1.0.0,<1.1.0a0 and cannot co-resolve with leidenalg 0.9.1.
+  - conda-forge::anndata=0.11.4
+  - conda-forge::pandas=2.3.0
+  - conda-forge::python=3.11.18
   - conda-forge::python-igraph=0.10.8
   - conda-forge::leidenalg=0.9.1

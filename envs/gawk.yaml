@@ -1,5 +1,7 @@
+# Upstream nf-core/scrnaseq 4.2.0 GAWK / STAR_GENOMEPARAMS_UPGRADE env.
 name: gawk
 channels:
   - conda-forge
+  - bioconda
 dependencies:
   - conda-forge::gawk=5.3.1

@@ -1,6 +1,16 @@
+# Coreutils/gzip utility environment.
+# Replaces the upstream GUNZIP module container with the exact nf-core/scrnaseq
+# 4.2.0 gunzip environment.yml pins. Also used by the port-added shell-only
+# rules collect_versions and workflow_summary (mkdir/cat), which have no
+# upstream container of their own.
 name: gzip
 channels:
   - conda-forge
+  - bioconda
 dependencies:
   - conda-forge::coreutils=9.5
+  - conda-forge::grep=3.11
   - conda-forge::gzip=1.13
+  - conda-forge::lbzip2=2.5
+  - conda-forge::sed=4.8
+  - conda-forge::tar=1.34
