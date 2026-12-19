@@ -161,6 +161,35 @@ def plan_has(plan_text, rule, state="run"):
     return any(rule in ln and ("[%s" % state) in ln for ln in plan_text.splitlines())
 
 
+def flag_tokens(args, flag):
+    """Tokens following a multi-value flag up to the next `--` option."""
+    if flag not in args:
+        return []
+    out = []
+    for tok in args[args.index(flag) + 1:]:
+        if tok.startswith("--"):
+            break
+        out.append(tok)
+    return out
+
+
+def flag_value(args, flag):
+    if flag in args and args.index(flag) + 1 < len(args):
+        return args[args.index(flag) + 1]
+    for tok in args:
+        if tok.startswith(flag + "="):
+            return tok.split("=", 1)[1]
+    return None
+
+
+def tmp_leaks(sb, prefixes):
+    leaked = []
+    for p in (sb.dir / "tmp").iterdir():
+        if any(p.name.startswith(pre) for pre in prefixes):
+            leaked.append(p.name)
+    return sorted(leaked)
+
+
 def test_default_simpleaf():
     sb = Sandbox("default")
     try:
@@ -170,8 +199,14 @@ def test_default_simpleaf():
         for s in ("S1", "S2"):
             check(sb.out("simpleaf", s, "simpleaf_quant", "af_quant", "alevin", "quants.h5ad").is_file(),
                   "default: missing simpleaf quants for %s" % s)
+            check(("r1=%s_R1.fastq.gz" % s) in sb.out(
+                "simpleaf", s, "simpleaf_quant", "af_quant", "alevin", "quants.h5ad").read_text(),
+                "default: simpleaf quants for %s not sample-correct" % s)
             check(sb.out("simpleaf", s, "qcatch", "%s_qcatch_report.html" % s).is_file(),
                   "default: missing qcatch report for %s" % s)
+            check(("results/simpleaf/%s/simpleaf_quant/af_quant" % s) in sb.out(
+                "simpleaf", s, "qcatch", "%s_qcatch_report.html" % s).read_text(),
+                "default: qcatch report for %s came from another sample" % s)
             check(sb.out("simpleaf", s, "qcatch", "%s_filtered_quants.h5ad" % s).is_file(),
                   "default: missing qcatch h5ad for %s" % s)
             check(sb.out("simpleaf", s, "qcatch", "%s_metrics_summary.csv" % s).is_file(),
@@ -223,8 +258,12 @@ def test_default_simpleaf():
             check("chemistry=10xv2 " in ex, "default: simpleaf quant chemistry != 10xv2: %s" % ex)
             check("10x_V2_barcode_whitelist.txt.gz" in ex, "default: simpleaf quant wrong whitelist: %s" % ex)
             check("resolution=cr-like" in ex, "default: simpleaf resolution != cr-like")
-            check("t2g=refs/simpleaf_index/ref/t2g_3col.tsv" in ex,
+            check("t2g=" in ex and ex.split("t2g=", 1)[1].split()[0].endswith(
+                "refs/simpleaf_index/ref/t2g_3col.tsv"),
                   "default: simpleaf index t2g not wired: %s" % ex)
+            check("index=" in ex and ex.split("index=", 1)[1].split()[0].endswith(
+                "refs/simpleaf_index/index"),
+                  "default: simpleaf index not wired: %s" % ex)
         qc = sb.calls("qcatch")
         check(len(qc) == 2 and all("chemistry=10X_3p_v2" in c["extra"] for c in qc),
               "default: qcatch chemistry mapping wrong: %r" % [c["extra"] for c in qc])
@@ -252,6 +291,8 @@ def test_default_simpleaf():
         check(len(mq) == 1 and "meta=3" in mq[0]["extra"], "default: multiqc metadata staging wrong")
         staged = int(mq[0]["extra"].split("staged=")[1].split()[0])
         check(staged >= 10, "default: multiqc staged too few inputs: %d" % staged)
+        leaks = tmp_leaks(sb, ("simpleaf_quant.", "qcatch.", "star_align.", "cellbender.", "multiqc."))
+        check(not leaks, "default: scratch directories leaked after success: %r" % leaks)
         # Rerun with --rerun: idempotent publish, no nested output directories.
         sb.clear_calls()
         p2 = sb.run("--rerun", samples=None, timeout=240)
@@ -264,6 +305,113 @@ def test_default_simpleaf():
             check(not sb.out("multiqc", "multiqc_data", "multiqc_data").exists(),
                   "rerun: multiqc data nested")
             check(len(sb.calls()) > 0, "rerun: --rerun did not execute rules")
+            leaks = tmp_leaks(sb, ("simpleaf_quant.", "qcatch.", "star_align.", "cellbender.", "multiqc."))
+            check(not leaks, "default rerun: scratch directories leaked: %r" % leaks)
+    finally:
+        sb.cleanup()
+
+
+def test_scratch_concurrency():
+    # Slow boundary stubs make concurrent instances overlap. A fixed shared
+    # scratch/output/config directory races; per-instance mktemp dirs stay
+    # isolated and produce sample-correct outputs.
+    sb = Sandbox("scratch-conc")
+    try:
+        (sb.dir / "control" / "slow-simpleaf_quant").write_text("1.0\n")
+        (sb.dir / "control" / "slow-qcatch").write_text("1.0\n")
+        p = sb.run(samples=None, j=2, timeout=300)
+        if p.returncode != 0:
+            return
+        sfq = [c for c in sb.calls("simpleaf") if "sub=quant" in c["extra"]]
+        check(len(sfq) == 2, "concurrency: expected 2 simpleaf quant calls, got %d" % len(sfq))
+        sf_outs = [c["args"][c["args"].index("--output") + 1] for c in sfq
+                   if "--output" in c["args"]]
+        check(len(set(sf_outs)) == 2 and len(set(c["cwd"] for c in sfq)) == 2,
+              "concurrency: simpleaf quant instances shared cwd/output: %r" % sf_outs)
+        for s in ("S1", "S2"):
+            d = sb.out("simpleaf", s, "simpleaf_quant", "af_quant", "alevin", "quants.h5ad")
+            check(d.is_file() and ("r1=%s_R1.fastq.gz" % s) in d.read_text(),
+                  "concurrency: simpleaf quant for %s wrong/missing" % s)
+            check(any(("simpleaf_quant.%s." % s) in o for o in sf_outs),
+                  "concurrency: simpleaf quant scratch for %s not per-instance: %r" % (s, sf_outs))
+        qc = sb.calls("qcatch")
+        check(len(qc) == 2, "concurrency: expected 2 qcatch calls, got %d" % len(qc))
+        qc_outs = [c["args"][c["args"].index("--output") + 1] for c in qc
+                   if "--output" in c["args"]]
+        check(len(set(qc_outs)) == 2 and len(set(c["cwd"] for c in qc)) == 2,
+              "concurrency: qcatch instances shared cwd/output: %r" % qc_outs)
+        for s in ("S1", "S2"):
+            rep = sb.out("simpleaf", s, "qcatch", "%s_qcatch_report.html" % s)
+            check(rep.is_file() and ("/results/simpleaf/%s/simpleaf_quant/af_quant" % s) in rep.read_text(),
+                  "concurrency: qcatch report for %s came from another sample" % s)
+            check(any(("qcatch.%s." % s) in o for o in qc_outs),
+                  "concurrency: qcatch scratch for %s not per-instance: %r" % (s, qc_outs))
+        leaks = tmp_leaks(sb, ("simpleaf_quant.", "qcatch.", "star_align.", "cellbender.", "multiqc."))
+        check(not leaks, "concurrency: scratch leaked: %r" % leaks)
+    finally:
+        sb.cleanup()
+
+    # cellranger_multi concurrent samples: per-instance config.csv and staging.
+    sb = Sandbox("scratch-conc-multi")
+    try:
+        (sb.dir / "control" / "slow-cellranger_multi").write_text("1.0\n")
+        p = sb.run("--arg", "aligner=cellranger", "--arg", "cellranger_multi=true",
+                   "--arg", "skip_cellbender=true", "--arg", "skip_fastqc=true",
+                   "--arg", "skip_multiqc=true", samples=None, j=2, timeout=300)
+        if p.returncode != 0:
+            return
+        multis = [c for c in sb.calls("cellranger") if "sub=multi" in c["extra"]]
+        check(len(multis) == 2, "concurrency: expected 2 cellranger multi calls, got %d" % len(multis))
+        csvs = [flag_value(c["args"], "--csv") for c in multis]
+        check(len(set(csvs)) == 2 and len(set(c["cwd"] for c in multis)) == 2,
+              "concurrency: cellranger multi instances shared cwd/config: %r" % csvs)
+        for c in multis:
+            ident = c["args"][c["args"].index("--id") + 1]
+            check(("%s,./fastq_all/gex,,Gene Expression" % ident) in c["extra"],
+                  "concurrency: cellranger multi %s read another sample's config" % ident)
+            check(any(("cellranger_multi.%s." % ident) in x for x in csvs),
+                  "concurrency: cellranger multi config for %s not per-instance: %r" % (ident, csvs))
+        leaks = tmp_leaks(sb, ("cellranger_multi.",))
+        check(not leaks, "concurrency: cellranger_multi scratch leaked: %r" % leaks)
+    finally:
+        sb.cleanup()
+
+    # Failure-path cleanup: EXIT traps must remove scratch when a rule fails.
+    sb = Sandbox("scratch-fail-cleanup")
+    try:
+        sb.control("fail-simpleaf_quant")
+        p = sb.run(samples=None, j=2, expect=1)
+        check("injected failure" in (p.stdout + p.stderr),
+              "failure cleanup: simpleaf failure not surfaced")
+        leaks = tmp_leaks(sb, ("simpleaf_quant.", "qcatch.", "star_align.",
+                               "cellbender.", "multiqc."))
+        check(not leaks, "failure cleanup: simpleaf scratch leaked after failure: %r" % leaks)
+    finally:
+        sb.cleanup()
+
+    sb = Sandbox("scratch-fail-cleanup-qc")
+    try:
+        sb.control("fail-qcatch")
+        p = sb.run("--arg", "skip_fastqc=true", "--arg", "skip_multiqc=true",
+                   "--arg", "skip_cellbender=true", expect=1)
+        check("injected failure" in (p.stdout + p.stderr),
+              "failure cleanup: qcatch failure not surfaced")
+        leaks = tmp_leaks(sb, ("simpleaf_quant.", "qcatch.", "star_align.",
+                               "cellbender.", "multiqc."))
+        check(not leaks, "failure cleanup: qcatch scratch leaked after failure: %r" % leaks)
+    finally:
+        sb.cleanup()
+
+    sb = Sandbox("scratch-fail-cleanup-cb")
+    try:
+        sb.control("fail-cellbender")
+        p = sb.run("--arg", "skip_fastqc=true", "--arg", "skip_multiqc=true",
+                   "--arg", "skip_qcatch=true", expect=1)
+        check("injected failure" in (p.stdout + p.stderr),
+              "failure cleanup: cellbender failure not surfaced")
+        leaks = tmp_leaks(sb, ("simpleaf_quant.", "qcatch.", "star_align.",
+                               "cellbender.", "multiqc."))
+        check(not leaks, "failure cleanup: cellbender scratch leaked after failure: %r" % leaks)
     finally:
         sb.cleanup()
 
@@ -371,8 +519,14 @@ def test_simpleaf_gates():
         check(not any("sub=index" in c["extra"] for c in sf),
               "prebuilt simpleaf: index build rule ran")
         sfq = [c for c in sf if "sub=quant" in c["extra"]]
-        check(len(sfq) == 1 and "index=refs/prebuilt_index" in sfq[0]["extra"],
+        check(len(sfq) == 1 and "index=" in sfq[0]["extra"]
+              and sfq[0]["extra"].split("index=", 1)[1].split()[0].endswith("refs/prebuilt_index"),
               "prebuilt simpleaf: quant did not use prebuilt index: %r" % [c["extra"] for c in sfq])
+        vtext = sb.text("results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml")
+        check('"SIMPLEAF_INDEX":' not in vtext and '"SIMPLEAF_QUANT":' in vtext,
+              "collect_versions: prebuilt simpleaf index still reported")
+        check('"QCATCH":' not in vtext,
+              "collect_versions: QCATCH reported despite skip_qcatch=true")
     finally:
         sb.cleanup()
 
@@ -401,7 +555,8 @@ def test_simpleaf_gates():
         check(len(idx) == 1 and "mode=transcript" in idx[0]["extra"],
               "transcript_fasta: index not built in transcript mode: %r" % [c["extra"] for c in idx])
         sfq = [c for c in sb.calls("simpleaf") if "sub=quant" in c["extra"]]
-        check(len(sfq) == 1 and "t2g=refs/txp2gene.tsv" in sfq[0]["extra"],
+        check(len(sfq) == 1 and "t2g=" in sfq[0]["extra"]
+              and sfq[0]["extra"].split("t2g=", 1)[1].split()[0].endswith("refs/txp2gene.tsv"),
               "transcript_fasta: txp2gene override not passed: %r" % [c["extra"] for c in sfq])
     finally:
         sb.cleanup()
@@ -505,6 +660,12 @@ def test_kallisto_branches():
         kb_mtx = [c for c in sb.calls("python3") if "script=mtx_to_h5ad_kallisto.py" in c["extra"]]
         check(len(kb_mtx) == 2 and all("workflow=lamanno" in c["extra"] for c in kb_mtx),
               "kb lamanno: conversion workflow wrong")
+        for kind in ("counts_unfiltered", "counts_filtered"):
+            d = sb.out("kallisto", "S1.count", kind)
+            check((d / "spliced.mtx").is_file() and (d / "unspliced.mtx").is_file(),
+                  "kb lamanno: real spliced/unspliced matrices missing in %s" % kind)
+            check(not (d / "cells_x_genes.mtx").exists(),
+                  "kb lamanno: fabricated cells_x_genes.mtx present in %s" % kind)
     finally:
         sb.cleanup()
 
@@ -526,6 +687,16 @@ def test_kallisto_branches():
         kb_mtx = [c for c in sb.calls("python3") if "script=mtx_to_h5ad_kallisto.py" in c["extra"]]
         check(len(kb_mtx) == 2 and all("workflow=nac" in c["extra"] for c in kb_mtx),
               "kb nac: conversion workflow wrong")
+        for kind in ("counts_unfiltered", "counts_filtered"):
+            d = sb.out("kallisto", "S1.count", kind)
+            for part in ("mature", "nascent", "ambiguous"):
+                check((d / ("cells_x_genes.%s.mtx" % part)).is_file(),
+                      "kb nac: cells_x_genes.%s.mtx missing in %s" % (part, kind))
+            check((d / "cells_x_genes.barcodes.txt").is_file()
+                  and (d / "cells_x_genes.genes.txt").is_file(),
+                  "kb nac: barcodes/genes missing in %s" % kind)
+            check(not (d / "cells_x_genes.mtx").exists(),
+                  "kb nac: fabricated plain cells_x_genes.mtx present in %s" % kind)
     finally:
         sb.cleanup()
 
@@ -595,6 +766,11 @@ def test_star_branches():
             check(False, "star: STAR align not called")
             return
         ex = al[0]["extra"]
+        rg_tokens = flag_tokens(al[0]["args"], "--outSAMattrRGline")
+        check(rg_tokens == ["ID:S1", "SM:S1"],
+              "star RG: expected exact argv tokens ['ID:S1','SM:S1'], got %r" % rg_tokens)
+        check(not any(("'" in a or '"' in a) for a in al[0]["args"]),
+              "star RG: literal quote reached STAR argv: %r" % al[0]["args"])
         for needle in ("sub=align", "refs/star_index/star",
                        "soloType=CB_UMI_Simple", "soloFeatures=Gene", "UMIlen=10",
                        "whitelist=", "whitelist_10XV2.txt", "refs/refdata_genes.gtf",
@@ -655,6 +831,11 @@ def test_star_branches():
               "star expected_cells: cell filter wrong: %s" % ex)
         check("gtf= " in ex, "star_ignore_sjdbgtf: --sjdbGTFfile still passed")
         check("CN:MyCenter" in ex and "SM:S1" in ex, "seq_center: RG line wrong: %s" % ex)
+        rg_tokens = flag_tokens(al[0]["args"], "--outSAMattrRGline")
+        check(rg_tokens == ["ID:S1", "CN:MyCenter", "SM:S1"],
+              "seq_center: expected exact RG tokens without literal quotes, got %r" % rg_tokens)
+        check(not any(("'" in a or '"' in a) for a in al[0]["args"]),
+              "seq_center: literal quote reached STAR argv: %r" % al[0]["args"])
         check(not sb.out("star", "S1", "S1.Aligned.sortedByCoord.out.bam").exists(),
               "star save_align_intermeds=false: BAM should not be published")
         st_mtx = [c for c in sb.calls("python3") if "script=mtx_to_h5ad_star.py" in c["extra"]]
@@ -688,6 +869,10 @@ def test_star_branches():
             st_mtx = [c for c in sb.calls("python3") if "script=mtx_to_h5ad_star.py" in c["extra"]]
             check(len(st_mtx) == 0, "star smartseq: h5ad conversions should be gated off")
             check(len(sb.calls("cellbender")) == 0, "star smartseq: cellbender should be gated off")
+            vtext = sb.text("results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml")
+            check('"CELLBENDER_REMOVEBACKGROUND":' not in vtext
+                  and '"ANNDATA_BARCODES":' not in vtext and '"STAR_ALIGN":' in vtext,
+                  "collect_versions: star smartseq cellbender block reported despite skip")
     finally:
         sb.cleanup()
 
@@ -716,6 +901,29 @@ def test_star_branches():
         check(len(al) == 1 and "star_index_upgraded/star" in al[0]["extra"],
               "star legacy: alignment did not use upgraded index: %r" % [c["extra"] for c in al])
         check(len(sb.calls("gawk")) >= 1, "star legacy: gawk upgrade did not execute")
+        # Stale upgraded dir must not override an explicit non-legacy star_index.
+        sb.clear_calls()
+        p2 = sb.run(*common, "--arg", "protocol=10XV2", "--arg", "star_index=refs/legacy_star",
+                    "--rerun")
+        if p2.returncode == 0:
+            al = [c for c in sb.calls("STAR") if "sub=align" in c["extra"]]
+            check(len(al) == 1 and al[0]["extra"].split("genomeDir=", 1)[1].split()[0].endswith(
+                "refs/legacy_star"),
+                  "star explicit index: stale upgraded dir shadowed explicit star_index: %r" %
+                  [c["extra"] for c in al])
+            check(not any("star_index_upgraded/star" in c["extra"] for c in al),
+                  "star explicit index: alignment used stale upgraded dir")
+        # A fresh genomeGenerate must clear the stale upgraded directory too.
+        sb.clear_calls()
+        p3 = sb.run(*common, "--arg", "protocol=10XV2", "--rerun")
+        if p3.returncode == 0:
+            check(not (sb.repo / "refs" / "star_index_upgraded").exists(),
+                  "star built index: stale refs/star_index_upgraded was not cleared")
+            al = [c for c in sb.calls("STAR") if "sub=align" in c["extra"]]
+            check(len(al) == 1 and al[0]["extra"].split("genomeDir=", 1)[1].split()[0].endswith(
+                "refs/star_index/star"),
+                  "star built index: alignment did not use fresh built index: %r" %
+                  [c["extra"] for c in al])
     finally:
         sb.cleanup()
 
@@ -763,25 +971,62 @@ def test_star_branches():
 
 
 def test_proprietary_boundary():
-    # Fail fast without licensed 10x binaries on PATH (no fake outputs).
-    for target, binary, extra in (
-        ("cellranger_mkgtf", "cellranger", ["--arg", "aligner=cellranger"]),
-        ("cellrangerarc_mkgtf", "cellranger-arc",
-         ["--arg", "aligner=cellrangerarc"]),
+    # Fail fast without licensed 10x binaries on PATH for ALL EIGHT proprietary
+    # rules (no fake outputs).
+    prop_cases = [
+        ("cellranger_mkgtf", "cellranger", ["--arg", "aligner=cellranger"],
+         ["refs/refdata_genes.filtered.gtf"]),
+        ("cellranger_mkref", "cellranger", ["--arg", "aligner=cellranger"],
+         ["refs/cellranger_reference"]),
+        ("cellranger_count", "cellranger", ["--arg", "aligner=cellranger"],
+         ["results/cellranger/count/S1/outs/web_summary.html",
+          "results/cellranger/count/S1/outs/filtered_feature_bc_matrix.h5"]),
+        ("cellranger_mkvdjref", "cellranger",
+         ["--arg", "aligner=cellranger", "--arg", "cellranger_multi=true"],
+         ["refs/cellranger_vdj_reference"]),
         ("cellranger_multi", "cellranger",
-         ["--arg", "aligner=cellranger", "--arg", "cellranger_multi=true"]),
-    ):
+         ["--arg", "aligner=cellranger", "--arg", "cellranger_multi=true"],
+         ["results/cellranger/multi/S1/outs/web_summary.html"]),
+        ("cellrangerarc_mkgtf", "cellranger-arc", ["--arg", "aligner=cellrangerarc"],
+         ["refs/cellrangerarc.filtered.gtf"]),
+        ("cellrangerarc_mkref", "cellranger-arc", ["--arg", "aligner=cellrangerarc"],
+         ["refs/cellrangerarc_reference/reference.json"]),
+        ("cellrangerarc_count", "cellranger-arc",
+         ["--arg", "aligner=cellrangerarc", "--arg", "protocol=auto"],
+         ["results/cellrangerarc/count/S1/outs/web_summary.html"]),
+    ]
+    for target, binary, extra, outputs in prop_cases:
         sb = Sandbox("prop-absent-" + target, with_proprietary=False)
         try:
-            p = sb.run(*extra, "-t", target, j=1, expect=1)
+            # Minimal deterministic inputs so each target reaches its shell guard.
+            raw = sb.repo / "raw"
+            (sb.repo / "refs" / "refdata.fa").write_text(">chr1\nACGTACGT\n")
+            gtf = "chr1\ttest\tgene\t1\t4\t.\t+\t.\tgene_id \"g1\";\n"
+            (sb.repo / "refs" / "refdata_genes.gtf").write_text(gtf)
+            (sb.repo / "refs" / "refdata_genes.filtered.gtf").write_text(gtf)
+            (sb.repo / "refs" / "cellrangerarc.filtered.gtf").write_text(gtf)
+            if target in ("cellranger_count", "cellranger_multi"):
+                (sb.repo / "refs" / "cellranger_reference").mkdir(parents=True, exist_ok=True)
+            if target == "cellrangerarc_count":
+                (sb.repo / "refs" / "cellrangerarc_reference").mkdir(parents=True, exist_ok=True)
+                for assay, mates in (("gex", ("R1", "R2")), ("atac", ("R1", "R2", "R3"))):
+                    for mate in mates:
+                        dst = raw / ("S1_%s_S1_L001_%s_001.fastq.gz" % (assay, mate))
+                        dst.write_bytes(gzip.compress(b"@r\nACGT\n+\nIIII\n"))
+            if target == "cellranger_count":
+                for mate in ("R1", "R2"):
+                    dst = raw / ("S1_%s.fastq.gz" % mate)
+                    if not dst.exists():
+                        dst.write_bytes(gzip.compress(b"@r\nACGT\n+\nIIII\n"))
+            p = sb.run(*extra, "--arg", "skip_fastqc=true", "--arg", "skip_multiqc=true",
+                       "--arg", "skip_cellbender=true", "-t", target, j=1, expect=1)
             out = p.stdout + p.stderr
             check("proprietary" in out and "NOT verified" in out,
                   "%s: fail-fast diagnostic missing proprietary/not-verified wording" % target)
             check(binary in out, "%s: diagnostic does not name %s" % (target, binary))
-            check(not (sb.repo / "refs" / "cellranger_reference").exists(),
-                  "%s: produced cellranger_reference despite missing binary" % target)
-            check(not (sb.repo / "results" / "cellranger").exists(),
-                  "%s: produced cellranger results despite missing binary" % target)
+            for rel in outputs:
+                check(not (sb.repo / rel).exists(),
+                      "%s: published output %s despite missing binary" % (target, rel))
         finally:
             sb.cleanup()
 
@@ -818,6 +1063,10 @@ def test_proprietary_boundary():
               "cellranger count: raw h5ad missing")
         check(sb.out("cellranger", "mtx_conversions", "combined_filtered_matrix.h5ad").is_file(),
               "cellranger count: filtered concat missing")
+        vtext = sb.text("results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml")
+        check('"CELLRANGER_COUNT":' in vtext and '"CELLRANGER_MULTI":' not in vtext
+              and '"CELLRANGER_MKGTF":' in vtext and '"CELLRANGER_MKREF":' in vtext,
+              "collect_versions: cellranger count block wrong")
     finally:
         sb.cleanup()
 
@@ -843,27 +1092,31 @@ def test_proprietary_boundary():
     finally:
         sb.cleanup()
 
-    # cellranger_multi branch: S1 with every modality + CMO barcodes, S2 GEX only
+    # cellranger_multi branch: S1 with VDJ/AB/CRISPR/CMO + CMO barcodes, S2 GEX only
     sb = Sandbox("cr-multi")
     try:
         extra = sb.repo / "test" / "fixtures" / "multi"
         extra.mkdir(parents=True)
-        for mod in ("vdj", "ab", "beam", "crispr", "cmo"):
+        for mod in ("vdj", "ab", "crispr", "cmo"):
             for mate, src in (("R1", "S1_R1.fastq.gz"), ("R2", "S1_R2.fastq.gz")):
                 shutil.copy(sb.repo / "test" / "fixtures" / "raw" / src,
                             extra / ("S1_%s_%s.fastq.gz" % (mod, mate)))
-        rows = ["sample\tvdj_fastq_1\tvdj_fastq_2\tab_fastq_1\tab_fastq_2\tbeam_fastq_1\tbeam_fastq_2\tcrispr_fastq_1\tcrispr_fastq_2\tcmo_fastq_1\tcmo_fastq_2"]
-        s1 = ["S1"]
-        for mod in ("vdj", "ab", "beam", "crispr", "cmo"):
+        cols = ["sample", "vdj_fastq_1", "vdj_fastq_2", "ab_fastq_1", "ab_fastq_2",
+                "beam_fastq_1", "beam_fastq_2", "crispr_fastq_1", "crispr_fastq_2",
+                "cmo_fastq_1", "cmo_fastq_2"]
+        s1 = {"sample": "S1"}
+        for mod in ("vdj", "ab", "crispr", "cmo"):
             for mate in ("R1", "R2"):
-                s1.append("test/fixtures/multi/S1_%s_%s.fastq.gz" % (mod, mate))
-        rows.append("\t".join(s1))
-        rows.append("S2" + "\t" * 10)
+                s1["%s_fastq_%s" % (mod, mate[-1])] = "test/fixtures/multi/S1_%s_%s.fastq.gz" % (mod, mate)
+        rows = ["\t".join(cols),
+                "\t".join(s1.get(c, "") for c in cols),
+                "S2" + "\t" * (len(cols) - 1)]
         (sb.repo / "refs" / "cellranger_multi_metadata.tsv").write_text("\n".join(rows) + "\n")
         (sb.repo / "test" / "fixtures" / "fb_reference.csv").write_text(
             "id,name,sequence,feature_type\nAB1,CD3,ACGT,Antibody Capture\n")
         (sb.repo / "test" / "fixtures" / "cmo_barcodes.csv").write_text(
-            "sample,cmo_ids,description\nS1,CMO1,CellLineA\n")
+            "sample,multiplexed_sample_id,description,cmo_ids\n"
+            "S1,S1_CMO,CellLineA,CMO1\n")
         p = sb.run("--arg", "aligner=cellranger", "--arg", "cellranger_multi=true",
                    "--arg", "cellranger_multi_fb_reference=test/fixtures/fb_reference.csv",
                    "--arg", "cellranger_multi_barcodes=test/fixtures/cmo_barcodes.csv",
@@ -872,8 +1125,11 @@ def test_proprietary_boundary():
         if p.returncode != 0:
             return
         cr = sb.calls("cellranger")
-        check(any("sub=mkvdjref" in c["extra"] for c in cr),
-              "cellranger multi: mkvdjref did not run")
+        mkv = [c for c in cr if "sub=mkvdjref" in c["extra"]]
+        check(len(mkv) == 1 and "genome=cellranger_vdj_reference" in mkv[0]["extra"]
+              and "genome=refs/" not in mkv[0]["extra"],
+              "cellranger multi: mkvdjref did not use plain genome folder name: %r" %
+              [c["extra"] for c in mkv])
         multis = [c for c in cr if "sub=multi" in c["extra"]]
         check(len(multis) == 2, "cellranger multi: expected 2 multi calls, got %d" % len(multis))
         by_id = {}
@@ -885,10 +1141,12 @@ def test_proprietary_boundary():
         for needle in ("[gene-expression]", "[vdj]", "[feature]", "[libraries]", "[samples]",
                        "S1,./fastq_all/gex,,Gene Expression", "S1,./fastq_all/vdj,,VDJ",
                        "S1,./fastq_all/ab,,Antibody Capture",
-                       "S1,./fastq_all/beam,,Antigen Capture",
                        "S1,./fastq_all/crispr,,CRISPR Guide Capture",
-                       "S1,./fastq_all/cmo,,Multiplexing Capture", "CMO1,CellLineA"):
-            check(needle in s1cfg, "cellranger multi S1 config missing %r: %s" % (needle, s1cfg[:400]))
+                       "S1,./fastq_all/cmo,,Multiplexing Capture",
+                       "sample_id,cmo_ids,description", "S1_CMO,CMO1,CellLineA"):
+            check(needle in s1cfg, "cellranger multi S1 config missing %r: %s" % (needle, s1cfg[:500]))
+        check("Antigen Capture" not in s1cfg and "./fastq_all/beam" not in s1cfg,
+              "cellranger multi S1 config must not carry a BEAM/Antigen row: %s" % s1cfg[:500])
         for bad in ("[vdj]", "[feature]", "[samples]", "Antibody Capture", "VDJ"):
             check(bad not in s2cfg, "cellranger multi S2 GEX-only config unexpectedly has %r" % bad)
         check("S2,./fastq_all/gex,,Gene Expression" in s2cfg,
@@ -902,6 +1160,12 @@ def test_proprietary_boundary():
         check(len(mmtx) == 4, "cellranger multi: expected 4 h5ad conversions (2 samples x raw/filtered), got %d" % len(mmtx))
         check(sb.out("cellranger", "mtx_conversions", "combined_filtered_matrix.h5ad").is_file(),
               "cellranger multi: combined filtered h5ad missing")
+        vtext = sb.text("results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml")
+        check('"CELLRANGER_MULTI":' in vtext and '"CELLRANGER_COUNT":' not in vtext
+              and '"CELLRANGER_MKVDJREF":' in vtext,
+              "collect_versions: cellranger multi block missing MULTI/MKVDJREF or still reports COUNT")
+        leaks = tmp_leaks(sb, ("cellranger_multi.",))
+        check(not leaks, "cellranger multi: scratch leaked: %r" % leaks)
     finally:
         sb.cleanup()
 
@@ -926,6 +1190,131 @@ def test_proprietary_boundary():
     finally:
         sb.cleanup()
 
+    # cellranger_multi BEAM/Antigen Capture fails closed (upstream not implemented)
+    sb = Sandbox("cr-multi-beam-guard")
+    try:
+        extra = sb.repo / "test" / "fixtures" / "multi"
+        extra.mkdir(parents=True)
+        for mate, src in (("R1", "S1_R1.fastq.gz"), ("R2", "S1_R2.fastq.gz")):
+            shutil.copy(sb.repo / "test" / "fixtures" / "raw" / src,
+                        extra / ("S1_beam_%s.fastq.gz" % mate))
+        cols = ["sample", "vdj_fastq_1", "vdj_fastq_2", "ab_fastq_1", "ab_fastq_2",
+                "beam_fastq_1", "beam_fastq_2", "crispr_fastq_1", "crispr_fastq_2",
+                "cmo_fastq_1", "cmo_fastq_2"]
+        s1 = {"sample": "S1", "beam_fastq_1": "test/fixtures/multi/S1_beam_R1.fastq.gz",
+              "beam_fastq_2": "test/fixtures/multi/S1_beam_R2.fastq.gz"}
+        rows = ["\t".join(cols), "\t".join(s1.get(c, "") for c in cols),
+                "S2" + "\t" * (len(cols) - 1)]
+        (sb.repo / "refs" / "cellranger_multi_metadata.tsv").write_text("\n".join(rows) + "\n")
+        (sb.repo / "refs" / "cellranger_reference").mkdir(parents=True, exist_ok=True)
+        p = sb.run("--arg", "aligner=cellranger", "--arg", "cellranger_multi=true",
+                   "-t", "cellranger_multi", j=1, expect=1)
+        out = p.stdout + p.stderr
+        check("BEAM" in out and "not implemented" in out,
+              "cellranger multi BEAM guard: expected fail-closed diagnostic: %s" % out[-800:])
+        check(len([c for c in sb.calls("cellranger") if "sub=multi" in c["extra"]]) == 0,
+              "cellranger multi BEAM guard: cellranger multi was invoked")
+        check(not sb.out("cellranger", "multi", "S1", "outs", "web_summary.html").exists()
+              and not sb.out("cellranger", "multi", "S1", "outs", "per_sample_outs", "S1",
+                             "count", "sample_filtered_feature_bc_matrix.h5").exists(),
+              "cellranger multi BEAM guard: published multi output")
+        check(not tmp_leaks(sb, ("cellranger_multi.",)),
+              "cellranger multi BEAM guard: scratch leaked on failure: %r" %
+              tmp_leaks(sb, ("cellranger_multi.",)))
+    finally:
+        sb.cleanup()
+
+    # cellranger_multi barcode schema: old header / missing row fail closed;
+    # documented schema maps multiplexed_sample_id -> sample_id column.
+    sb = Sandbox("cr-multi-barcode-schema")
+    try:
+        extra = sb.repo / "test" / "fixtures" / "multi"
+        extra.mkdir(parents=True)
+        for mate, src in (("R1", "S1_R1.fastq.gz"), ("R2", "S1_R2.fastq.gz")):
+            shutil.copy(sb.repo / "test" / "fixtures" / "raw" / src,
+                        extra / ("S1_cmo_%s.fastq.gz" % mate))
+        cols = ["sample", "vdj_fastq_1", "vdj_fastq_2", "ab_fastq_1", "ab_fastq_2",
+                "beam_fastq_1", "beam_fastq_2", "crispr_fastq_1", "crispr_fastq_2",
+                "cmo_fastq_1", "cmo_fastq_2"]
+        s1 = {"sample": "S1", "cmo_fastq_1": "test/fixtures/multi/S1_cmo_R1.fastq.gz",
+              "cmo_fastq_2": "test/fixtures/multi/S1_cmo_R2.fastq.gz"}
+        rows = ["\t".join(cols), "\t".join(s1.get(c, "") for c in cols),
+                "S2" + "\t" * (len(cols) - 1)]
+        (sb.repo / "refs" / "cellranger_multi_metadata.tsv").write_text("\n".join(rows) + "\n")
+        (sb.repo / "refs" / "cellranger_reference").mkdir(parents=True, exist_ok=True)
+        tbl = sb.repo / "test" / "fixtures" / "cmo_barcodes.csv"
+        tbl.write_text("sample,cmo_ids,description\nS1,CMO1,CellLineA\n")
+        p = sb.run("--arg", "aligner=cellranger", "--arg", "cellranger_multi=true",
+                   "--arg", "cellranger_multi_barcodes=test/fixtures/cmo_barcodes.csv",
+                   "-t", "cellranger_multi", j=1, expect=1)
+        out = p.stdout + p.stderr
+        check("missing required column" in out and "multiplexed_sample_id" in out,
+              "cellranger multi barcode schema: old header was not rejected: %s" % out[-800:])
+        tbl.write_text("sample,multiplexed_sample_id,description,cmo_ids\n"
+                       "S2,S2_CMO,CellLineB,CMO2\n")
+        p2 = sb.run("--arg", "aligner=cellranger", "--arg", "cellranger_multi=true",
+                    "--arg", "cellranger_multi_barcodes=test/fixtures/cmo_barcodes.csv",
+                    "-t", "cellranger_multi", j=1, expect=1)
+        out2 = p2.stdout + p2.stderr
+        check("no CMO row for sample S1" in out2,
+              "cellranger multi barcode schema: missing sample row not rejected: %s" % out2[-800:])
+        check(not sb.out("cellranger", "multi", "S1", "outs", "web_summary.html").exists()
+              and not sb.out("cellranger", "multi", "S1", "outs", "per_sample_outs", "S1",
+                             "count", "sample_filtered_feature_bc_matrix.h5").exists(),
+              "cellranger multi barcode schema: output published on failure")
+        # half-filled modality pair (empty R1, non-empty R2) fails closed too
+        s1_half = dict(s1)
+        s1_half.pop("cmo_fastq_1", None)
+        rows_half = ["\t".join(cols), "\t".join(s1_half.get(c, "") for c in cols),
+                     "S2" + "\t" * (len(cols) - 1)]
+        (sb.repo / "refs" / "cellranger_multi_metadata.tsv").write_text("\n".join(rows_half) + "\n")
+        tbl.write_text("sample,multiplexed_sample_id,description,cmo_ids\n"
+                       "S1,S1_CMO,CellLineA,CMO1\n")
+        p3 = sb.run("--arg", "aligner=cellranger", "--arg", "cellranger_multi=true",
+                    "--arg", "cellranger_multi_barcodes=test/fixtures/cmo_barcodes.csv",
+                    "-t", "cellranger_multi", j=1, expect=1)
+        check("must both be set or both be empty" in (p3.stdout + p3.stderr),
+              "cellranger multi half-filled pair: expected fail-fast diagnostic: %s" %
+              (p3.stdout + p3.stderr)[-600:])
+        leaks = tmp_leaks(sb, ("cellranger_multi.",))
+        check(not leaks, "cellranger multi failure paths leaked scratch: %r" % leaks)
+    finally:
+        sb.cleanup()
+
+    # cellranger_multi with a prebuilt GEX reference and build_cellranger_index=false
+    # (no mkref output to resolve: the static transcriptome input was removed).
+    sb = Sandbox("cr-multi-gex-prebuilt")
+    try:
+        pre = sb.repo / "refs" / "prebuilt_cr"
+        (pre / "fasta").mkdir(parents=True)
+        (pre / "fasta" / "genome.fa").write_text(">chr1\nACGT\n")
+        (pre / "reference.json").write_text("{}\n")
+        p = sb.run("--arg", "aligner=cellranger", "--arg", "cellranger_multi=true",
+                   "--arg", "build_cellranger_index=false",
+                   "--arg", "cellranger_multi_gex_reference=refs/prebuilt_cr",
+                   "--arg", "skip_cellrangermulti_vdjref=true",
+                   "--arg", "skip_cellbender=true", "--arg", "skip_fastqc=true",
+                   "--arg", "skip_multiqc=true", timeout=240)
+        if p.returncode != 0:
+            return
+        cr = sb.calls("cellranger")
+        check(not any(("sub=mkgtf" in c["extra"] or "sub=mkref" in c["extra"]
+                       or "sub=mkvdjref" in c["extra"]) for c in cr),
+              "cellranger multi prebuilt GEX: index build rule ran: %r" %
+              [c["extra"] for c in cr])
+        multis = [c for c in cr if "sub=multi" in c["extra"]]
+        check(len(multis) == 1 and "prebuilt_cr" in multis[0]["extra"],
+              "cellranger multi prebuilt GEX: did not use prebuilt reference: %r" %
+              [c["extra"] for c in multis])
+        check(sb.out("cellranger", "multi", "S1", "outs", "web_summary.html").is_file(),
+              "cellranger multi prebuilt GEX: output missing")
+        vtext = sb.text("results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml")
+        check('"CELLRANGER_MULTI":' in vtext and '"CELLRANGER_MKREF":' not in vtext
+              and '"CELLRANGER_MKGTF":' not in vtext and '"CELLRANGER_MKVDJREF":' not in vtext,
+              "collect_versions: prebuilt multi GEX reported skipped index builders")
+    finally:
+        sb.cleanup()
+
     # cellranger-arc branch (stub) with five multiome FASTQs per sample
     sb = Sandbox("cr-arc")
     try:
@@ -944,7 +1333,11 @@ def test_proprietary_boundary():
             return
         arc = sb.calls("cellranger-arc")
         check(any("sub=mkgtf" in c["extra"] for c in arc), "cellranger-arc: mkgtf not called")
-        check(any("sub=mkref" in c["extra"] for c in arc), "cellranger-arc: mkref not called")
+        mkr = [c for c in arc if "sub=mkref" in c["extra"]]
+        check(len(mkr) == 1 and "genome=cellrangerarc_reference" in mkr[0]["extra"]
+              and "genome=refs/" not in mkr[0]["extra"],
+              "cellranger-arc: mkref did not use plain genome folder name: %r" %
+              [c["extra"] for c in mkr])
         counts = [c for c in arc if "sub=count" in c["extra"]]
         check(len(counts) == 1 and "Gene Expression" in counts[0]["extra"]
               and "Chromatin Accessibility" in counts[0]["extra"],
@@ -958,6 +1351,32 @@ def test_proprietary_boundary():
         check(len([c for c in sb.calls("python3")
                    if "script=mtx_to_h5ad_cellranger.py" in c["extra"]]) == 2,
               "cellranger-arc: expected raw+filtered h5ad conversions")
+    finally:
+        sb.cleanup()
+
+    # non-default cellrangerarc_reference: genome is its plain basename and the
+    # built reference is published at the configured path (not the default).
+    sb = Sandbox("cr-arc-mkref-custom")
+    try:
+        gtf = "chr1\ttest\tgene\t1\t4\t.\t+\t.\tgene_id \"g1\";\n"
+        (sb.repo / "refs" / "refdata.fa").write_text(">chr1\nACGTACGT\n")
+        (sb.repo / "refs" / "refdata_genes.gtf").write_text(gtf)
+        (sb.repo / "refs" / "cellrangerarc.filtered.gtf").write_text(gtf)
+        p = sb.run("--arg", "aligner=cellrangerarc", "--arg", "protocol=auto",
+                   "--arg", "cellrangerarc_reference=refs/my_arc_ref",
+                   "--arg", "skip_fastqc=true", "--arg", "skip_multiqc=true",
+                   "--arg", "skip_cellbender=true",
+                   "-t", "cellrangerarc_mkref", j=1, expect=0)
+        if p.returncode == 0:
+            mkr = [c for c in sb.calls("cellranger-arc") if "sub=mkref" in c["extra"]]
+            check(len(mkr) == 1 and "genome=my_arc_ref" in mkr[0]["extra"]
+                  and "genome=refs/" not in mkr[0]["extra"],
+                  "cellranger-arc custom ref: mkref genome not plain basename: %r" %
+                  [c["extra"] for c in mkr])
+            check((sb.repo / "refs" / "my_arc_ref" / "reference.json").is_file(),
+                  "cellranger-arc custom ref: reference not published at configured path")
+            check(not (sb.repo / "refs" / "cellrangerarc_reference").exists(),
+                  "cellranger-arc custom ref: default reference path unexpectedly created")
     finally:
         sb.cleanup()
 
@@ -994,6 +1413,25 @@ def test_cellbender_fail_closed():
                   "cellbender recovery: filtered h5 missing")
             check(sb.out("simpleaf", "mtx_conversions", "S1", "S1_cellbender_filter_matrix.h5ad").is_file(),
                   "cellbender recovery: filtered h5ad missing")
+    finally:
+        sb.cleanup()
+
+    # FastQC stale declared results are cleared before a run (failed rerun
+    # cannot leave old green reports behind).
+    sb = Sandbox("fastqc-stale-clear")
+    try:
+        d = sb.repo / "results" / "fastqc"
+        d.mkdir(parents=True)
+        for f in ("S1_1_fastqc.html", "S1_1_fastqc.zip", "S1_2_fastqc.html", "S1_2_fastqc.zip"):
+            (d / f).write_text("STALE\n")
+        sb.control("fail-fastqc")
+        p = sb.run("--arg", "skip_multiqc=true", "--arg", "skip_qcatch=true",
+                   "--arg", "skip_cellbender=true", "--rerun", "-t", "fastqc", j=1, expect=1)
+        check("injected failure" in (p.stdout + p.stderr),
+              "fastqc stale clear: injected failure not surfaced")
+        left = [f for f in ("S1_1_fastqc.html", "S1_1_fastqc.zip",
+                            "S1_2_fastqc.html", "S1_2_fastqc.zip") if (d / f).exists()]
+        check(not left, "fastqc stale clear: declared results survived failed rerun: %r" % left)
     finally:
         sb.cleanup()
 
@@ -1044,6 +1482,18 @@ def test_dryrun_branch_matrix():
               "dry cr multi: cellranger_multi not scheduled")
         check(plan_has(pt, "mtx_to_h5ad_multi_raw_cohort_S1", "run"),
               "dry cr multi: multi h5ad conversion not scheduled")
+
+        # prebuilt multi GEX ref with build_cellranger_index=false must still plan
+        pt = plan("--arg", "aligner=cellranger", "--arg", "cellranger_multi=true",
+                  "--arg", "build_cellranger_index=false",
+                  "--arg", "cellranger_multi_gex_reference=refs/prebuilt_cr",
+                  "--arg", "skip_cellrangermulti_vdjref=true")
+        check(plan_has(pt, "cellranger_multi_cohort_S1", "run"),
+              "dry cr multi prebuilt GEX: cellranger_multi not scheduled (static transcriptome input still present?)")
+        check(plan_has(pt, "cellranger_mkref", "skip")
+              and plan_has(pt, "cellranger_mkgtf", "skip")
+              and plan_has(pt, "cellranger_mkvdjref", "skip"),
+              "dry cr multi prebuilt GEX: index builders not skipped")
 
         # cellrangerarc prebuilt reference branch
         pt = plan("--arg", "aligner=cellrangerarc", "--arg", "build_cellranger_index=false",
@@ -1135,6 +1585,7 @@ def test_dryrun_branch_matrix():
 
 TESTS = [
     test_default_simpleaf,
+    test_scratch_concurrency,
     test_simpleaf_gates,
     test_kallisto_branches,
     test_star_branches,

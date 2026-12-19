@@ -33,10 +33,25 @@ HELPER_BUNDLES = {
     ],
     "envs/anndata.yaml": ["scripts/barcodes.py"],
     "envs/anndatar.yaml": ["scripts/anndatar_convert.R"],
-    "envs/multiqc.yaml": ["assets/multiqc_config.yml"],
+    "envs/multiqc.yaml": ["assets/multiqc_config.yml", "scripts/cleanup_scratch.sh"],
+    "envs/proprietary.yaml": [
+        "scripts/cellranger_multi_barcodes.py",
+        "scripts/cleanup_scratch.sh",
+    ],
+    "envs/simpleaf.yaml": ["scripts/cleanup_scratch.sh"],
+    "envs/qcatch.yaml": ["scripts/cleanup_scratch.sh"],
+    "envs/star_align.yaml": ["scripts/cleanup_scratch.sh"],
+    "envs/cellbender.yaml": ["scripts/cleanup_scratch.sh"],
 }
 
-PIN_RE = re.compile(r"^(?:[A-Za-z0-9_.-]+::)?[A-Za-z0-9_.-]+=[^=<>!\s]+(?:=[^\s]+)?$")
+# Exact conda pins only: [channel::]name=version[=build]. Version/build must be
+# literal (no * wildcard, no comparator/range, no whitespace/pip).
+PIN_RE = re.compile(
+    r"^(?:[A-Za-z0-9_.-]+::)?"
+    r"[A-Za-z0-9_.-]+="
+    r"[0-9][A-Za-z0-9_.+-]*"
+    r"(?:=[A-Za-z0-9_.+-]+)?$"
+)
 errors = []
 
 

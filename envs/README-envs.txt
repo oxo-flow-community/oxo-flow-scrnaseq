@@ -5,14 +5,17 @@ Every rule in main.oxoflow declares one pinned conda environment under envs/
 (no docker/singularity directives). oxo-flow content-addresses each spec as
 <name>-<sha256(spec)[:8]>, so editing a spec creates a new environment key.
 
-Environment map (15 specs, all referenced by rules; every spec solved for
-linux-64 with conda 24.9.1/libmamba and CONDA_OVERRIDE_GLIBC=2.28):
+Environment map (15 specs, all referenced by rules; each spec pins the FULL
+transitive closure from a linux-64 solve with conda 24.9.1/libmamba,
+CONDA_SUBDIR=linux-64, CONDA_OVERRIDE_GLIBC=2.17, CONDA_OVERRIDE_LINUX=5.10;
+every package line is channel::name=version=build, not just top-level pins):
 
   fastqc.yaml              fastqc                      fastqc rule
   gzip.yaml                coreutils/grep/gzip/...     gunzip_fasta, gunzip_gtf,
                            (upstream GUNZIP env)       collect_versions, workflow_summary
   python.yaml              python 3.9.5                gtf_gene_filter, methods_description
-  gawk.yaml                gawk 5.3.1                  gtf_source_fix, star_genomeparams_upgrade
+  gawk.yaml                coreutils + gawk 5.3.1     gtf_source_fix, star_genomeparams_upgrade
+                           (readlink -f needs coreutils)
   proprietary.yaml         coreutils+gawk+python       all 8 Cell Ranger / cellranger-arc rules
   simpleaf.yaml            simpleaf/alevin-fry/         simpleaf_index, simpleaf_quant
                            piscem/salmon
@@ -58,8 +61,8 @@ Notes
   environment.yml files (or the module's conda directive for star_align and
   mtx_to_h5ad/concat_h5ad).
 - QCatch uses the bioconda noarch qcatch=0.2.12 package (the upstream module
-  pip-installs the same version) with its recipe closure pinned explicitly;
-  scrublet=0.2.3 is added because the recipe omits qcatch's PyPI
+  pip-installs the same version) with its full recipe closure pinned
+  explicitly; scrublet=0.2.3 is added because the recipe omits qcatch's PyPI
   scanpy[scrublet] extra used by --remove_doublets.
 - kb-python build pyhdfd78af_2 is pinned because it bundles the platform
   kallisto/bustools binaries inside kb_python/bins and intentionally drops the
@@ -67,7 +70,14 @@ Notes
 - SeuratObject resolves to 5.4.0 on conda-forge (5.5.0 is not published);
   collect_versions records the actual 5.4.0.
 - Helper-bundle hashes: env specs that back rules invoking repo-local helper
-  files (python, scanpy, anndata, anndatar, multiqc) embed
-  `# helper-bundle-sha256: <sha256>` over those files so helper edits change
-  the content-addressed env key. test/env_audit.py verifies each hash and
+  files (python, scanpy, anndata, anndatar, multiqc, proprietary, simpleaf,
+  qcatch, star_align, cellbender) embed `# helper-bundle-sha256: <sha256>`
+  over those files so helper edits change the content-addressed env key.
+  New in this revision: scripts/cleanup_scratch.sh (EXIT-trap scratch cleanup
+  used by the shell rules) and scripts/cellranger_multi_barcodes.py
+  (validated barcode-table parser). test/env_audit.py verifies each hash and
   fails if a helper is edited without updating the spec.
+- Full closure pins include qcatch's resolved anndata 0.12.19 and scrublet
+  0.2.3; cellbender's 229-package python 3.7/torch closure; anndatar's
+  266-package R 4.5/Bioconductor closure; kb-python's 176-package python 3.8
+  closure; and all other transitive dependencies (libgcc, openssl, etc.).

@@ -64,8 +64,8 @@ def mut_container(repo):
 
 
 def mut_unpinned(repo):
-    replace(repo / "envs/fastqc.yaml", "bioconda::fastqc=0.12.1",
-            "bioconda::fastqc>=0.12")
+    replace(repo / "envs/fastqc.yaml", "bioconda::fastqc=0.12.1=hdfd78af_0",
+            "bioconda::fastqc=0.12.*=hdfd78af_0")
 
 
 def mut_stale_hash(repo):
@@ -103,6 +103,53 @@ def mut_rerun_cleanup(repo):
             "mkdir -p results/star/{sample}")
 
 
+def mut_simpleaf_shared_scratch(repo):
+    replace(repo / "main.oxoflow",
+            'WORK=$(mktemp -d "${TMPDIR:-/tmp}/simpleaf_quant.{sample}.XXXXXX")\n'
+            "trap 'bash \"$CLEANUP_SCRIPT\" \"$WORK\"' EXIT\n"
+            'cd "$WORK"\n'
+            'export ALEVIN_FRY_HOME="$WORK"',
+            'WORK="$REPO_ROOT/simpleaf_quant_shared"\n'
+            'mkdir -p "$WORK"\n'
+            'cd "$WORK"\n'
+            'export ALEVIN_FRY_HOME="$WORK"')
+
+
+def mut_qcatch_shared_output(repo):
+    path = repo / "main.oxoflow"
+    text = path.read_text()
+    old = '"$WORK/qcatch"'
+    if old not in text:
+        raise SystemExit("mutation target missing: qcatch WORK output")
+    path.write_text(text.replace(old, '"$REPO_ROOT/qcatch_shared"'))
+
+
+def mut_multi_shared_config(repo):
+    replace(repo / "main.oxoflow",
+            'CONFIG_PATH="$WORK/cellranger_multi_config.csv"',
+            'CONFIG_PATH="$REPO_ROOT/cellranger_multi_config.csv"')
+
+
+def mut_multi_static_transcriptome(repo):
+    replace(repo / "main.oxoflow",
+            '    "{meta.cmo_fastq_1}", "{meta.cmo_fastq_2}",\n]',
+            '    "{meta.cmo_fastq_1}", "{meta.cmo_fastq_2}",\n'
+            '    "{config.transcriptome}",\n]')
+
+
+def mut_kb_wrong_output_contract(repo):
+    replace(repo / "main.oxoflow",
+            'files="spliced.mtx spliced.barcodes.txt spliced.genes.txt '
+            'unspliced.mtx unspliced.barcodes.txt unspliced.genes.txt"',
+            'files="cells_x_genes.mtx"')
+
+
+def mut_star_rg_quotes(repo):
+    replace(repo / "main.oxoflow",
+            'run_star --outSAMattrRGline "ID:{sample}" "SM:{sample}"',
+            'run_star --outSAMattrRGline "ID:{sample}" "\'SM:{sample}\'"')
+
+
 def main():
     # Static / offline mutations.
     run_case("strict-mode-removed", mut_strict, ["test/check_contract.py"])
@@ -117,6 +164,23 @@ def main():
              ["test/run_branches.py"],
              {"SCRNASEQ_TEST_ONLY": "test_default_simpleaf"})
     run_case("star-rerun-cleanup", mut_rerun_cleanup,
+             ["test/run_branches.py"],
+             {"SCRNASEQ_TEST_ONLY": "test_star_branches"})
+    run_case("simpleaf-shared-scratch", mut_simpleaf_shared_scratch,
+             ["test/run_branches.py"],
+             {"SCRNASEQ_TEST_ONLY": "test_scratch_concurrency"})
+    run_case("qcatch-shared-output", mut_qcatch_shared_output,
+             ["test/run_branches.py"],
+             {"SCRNASEQ_TEST_ONLY": "test_scratch_concurrency"})
+    run_case("cellranger-multi-shared-config", mut_multi_shared_config,
+             ["test/run_branches.py"],
+             {"SCRNASEQ_TEST_ONLY": "test_scratch_concurrency"})
+    run_case("cellranger-multi-static-transcriptome", mut_multi_static_transcriptome,
+             ["test/check_contract.py"])
+    run_case("kb-wrong-output-contract", mut_kb_wrong_output_contract,
+             ["test/run_branches.py"],
+             {"SCRNASEQ_TEST_ONLY": "test_kallisto_branches"})
+    run_case("star-rg-literal-quotes", mut_star_rg_quotes,
              ["test/run_branches.py"],
              {"SCRNASEQ_TEST_ONLY": "test_star_branches"})
     if failures:

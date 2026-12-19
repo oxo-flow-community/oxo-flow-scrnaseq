@@ -48,6 +48,19 @@ grep -Eq '^  [0-9]+\. cellranger_count_cohort_S1  \[skip:' /tmp/oxo-dryrun-multi
     || { echo "cellranger_count not skipped with cellranger_multi=true"; exit 1; }
 rm -f /tmp/oxo-dryrun-multi-$$.txt
 
+echo "==> dry-run cellranger_multi with prebuilt GEX reference and build_cellranger_index=false"
+"$OXO" dry-run main.oxoflow --samples first:1 --arg aligner=cellranger \
+    --arg cellranger_multi=true --arg build_cellranger_index=false \
+    --arg cellranger_multi_gex_reference=refs/prebuilt_cr \
+    --arg skip_cellrangermulti_vdjref=true > /tmp/oxo-dryrun-multipre-$$.txt 2>&1
+grep -Eq '^  [0-9]+\. cellranger_multi_cohort_S1  \[run:' /tmp/oxo-dryrun-multipre-$$.txt \
+    || { echo "cellranger_multi not planned with prebuilt GEX ref"; exit 1; }
+for gated in cellranger_mkgtf cellranger_mkref cellranger_mkvdjref; do
+    grep -Eq "^  [0-9]+\. ${gated}  \[skip:" /tmp/oxo-dryrun-multipre-$$.txt \
+        || { echo "${gated} not skipped with build_cellranger_index=false/prebuilt GEX"; exit 1; }
+done
+rm -f /tmp/oxo-dryrun-multipre-$$.txt
+
 echo "==> dry-run prebuilt-index branches (build rules skipped)"
 "$OXO" dry-run main.oxoflow --samples first:1 --arg simpleaf_index=refs/prebuilt_sa \
     > /tmp/oxo-dryrun-sa-$$.txt 2>&1

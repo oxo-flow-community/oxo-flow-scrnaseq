@@ -14,6 +14,7 @@ Runs without network access or third-party packages (Python 3.11+ tomllib):
   * the synthetic reference genome stays >= 50 kb (STAR 2.7.x double-free
     regression guard) and the fixtures/metadata tables stay consistent.
 """
+import glob
 import gzip
 import json
 import os
@@ -128,11 +129,14 @@ for name in PROPRIETARY:
     check(guard in shell, "%s: missing '%s' fail-fast guard" % (name, guard))
     check("proprietary" in shell.lower(), "%s: guard diagnostic must name the proprietary tool" % name)
     check("NOT verified" in shell, "%s: guard must state the branch is not verified" % name)
-    check(shell.find(guard) >= 0, "%s: guard missing" % name)
+    check(re.search(r"(?m)^command -v %s" % re.escape(binary), shell),
+          "%s: guard must be before tool invocation (command -v %s)" % (name, binary))
 prop_env = read("envs/proprietary.yaml")
-check("cellranger" not in [ln.strip()[2:].strip() for ln in prop_env.splitlines()
-                           if ln.strip().startswith("- ")]
-      or "cellbender" in prop_env, "proprietary env must not list cellranger as a conda package")
+prop_deps = [ln.strip()[2:].strip() for ln in prop_env.splitlines()
+             if ln.strip().startswith("- ")]
+prop_bad = [d for d in prop_deps
+            if re.match(r"^(?:[^:]+::)?(cellranger|cellranger-arc)(?:[=<>]|$)", d)]
+check(not prop_bad, "proprietary env must not list cellranger/cellranger-arc as conda packages: %r" % prop_bad)
 check("does NOT pretend to provide Cell Ranger" in prop_env,
       "proprietary env must document the boundary")
 
@@ -187,6 +191,113 @@ for needle in ("scanpy: 1.10.2", "anndata: 0.11.4", "pandas: 2.3.0",
                "cellbender: 0.3.2", "multiqc: 1.34", "simpleaf: 0.19.5"):
     check(needle in versions_shell, "collect_versions missing honest version: %s" % needle)
 check("SeuratObject: 5.5.0" not in versions_shell, "collect_versions still claims unavailable SeuratObject 5.5.0")
+for needle in ('"CELLRANGER_MULTI":', '"CELLRANGER_MKVDJREF":',
+               'if [ "{config.skip_qcatch}" != "true" ]', "STAR_DETAILS_SKIP"):
+    check(needle in versions_shell,
+          "collect_versions missing conditional/accurate block: %s" % needle)
+
+# Blocking review fixes are encoded in the workflow/helpers/docs.
+scratch_rules = [
+    "simpleaf_quant", "qcatch", "cellranger_multi", "cellrangerarc_count",
+    "cellrangerarc_mkref", "cellranger_mkvdjref", "star_align",
+    "cellbender_removebackground", "multiqc",
+]
+for name in scratch_rules:
+    shell = by_name[name]["shell"]
+    check('mktemp -d "${TMPDIR:-/tmp}/' in shell,
+          "%s: missing per-instance mktemp -d under TMPDIR" % name)
+    check("trap 'bash \"$CLEANUP_SCRIPT\" \"$WORK\"' EXIT" in shell,
+          "%s: missing EXIT trap to cleanup_scratch.sh" % name)
+check("\nexport ALEVIN_FRY_HOME=." not in by_name["simpleaf_quant"]["shell"],
+      "simpleaf_quant still uses shared ALEVIN_FRY_HOME=.")
+check('export ALEVIN_FRY_HOME="$WORK"' in by_name["simpleaf_quant"]["shell"],
+      "simpleaf_quant does not set ALEVIN_FRY_HOME to its per-instance scratch")
+check('--output "$WORK/simpleaf_quant"' in by_name["simpleaf_quant"]["shell"],
+      "simpleaf_quant output is not inside per-instance scratch")
+check('--output "$WORK/qcatch"' in by_name["qcatch"]["shell"],
+      "qcatch output is not inside per-instance scratch")
+check("cleanup_scratch.sh" in readme and "cleaned explicitly at the end" not in readme,
+      "README scratch/trap claim does not match helper-trap implementation")
+check("-o simpleaf_index" not in readme and "-o refs/simpleaf_index" in readme,
+      "README simpleaf_index -o path does not match the rule")
+check("select the whitelist" in readme or "selects the whitelist" in readme,
+      "README whitelist wording must describe automatic protocol selection")
+
+cm_shell = by_name["cellranger_multi"]["shell"]
+check("{config.transcriptome}" not in by_name["cellranger_multi"]["input"],
+      "cellranger_multi still has a static transcriptome input (breaks prebuilt GEX override)")
+check('$WORK/fastq_all/gex' in cm_shell and '$WORK/cellranger_multi_config.csv' in cm_shell,
+      "cellranger_multi staging/config is not in per-instance scratch")
+check("scripts/cellranger_multi_barcodes.py" in cm_shell,
+      "cellranger_multi does not use the documented barcode helper")
+check("gawk -F," not in cm_shell, "cellranger_multi still uses old gawk barcode parser")
+check('if [ -n "{meta.beam_fastq_1}" ] || [ -n "{meta.beam_fastq_2}" ]; then' in cm_shell
+      and "BEAM" in cm_shell and "not implemented" in cm_shell,
+      "cellranger_multi BEAM/Antigen Capture is not fail-closed")
+check("./fastq_all/beam,,Antigen Capture" not in cm_shell,
+      "cellranger_multi still emits an Antigen Capture library row")
+bc_helper = read("scripts/cellranger_multi_barcodes.py")
+for needle in ("sample,multiplexed_sample_id,", "description[,cmo_ids]", "sample_id", "cmo_ids", "--require-cmo"):
+    check(needle in bc_helper, "barcode helper missing documented schema element: %s" % needle)
+
+kb_shell = by_name["kallistobustools_count"]["shell"]
+for needle in ("spliced.mtx", "spliced.barcodes.txt", "spliced.genes.txt",
+               "unspliced.mtx", "unspliced.barcodes.txt", "unspliced.genes.txt",
+               "cells_x_genes.mature.mtx", "cells_x_genes.nascent.mtx",
+               "cells_x_genes.ambiguous.mtx", "cells_x_genes.barcodes.txt",
+               "cells_x_genes.genes.txt"):
+    check(needle in kb_shell, "kallistobustools_count missing real kb output check: %s" % needle)
+check("counts_unfiltered/cells_x_genes.mtx" not in kb_shell
+      and "counts_filtered/cells_x_genes.mtx" not in kb_shell,
+      "kallistobustools_count still requires fabricated cells_x_genes.mtx")
+check("spliced.{mtx,barcodes.txt,genes.txt}" in readme
+      and "cells_x_genes.{mature,nascent,ambiguous}.mtx" in readme,
+      "README kallisto workflow-specific output names are stale")
+
+star_shell = by_name["star_align"]["shell"]
+star_active = "\n".join(ln for ln in star_shell.splitlines()
+                        if not ln.lstrip().startswith("#"))
+check("'SM:" not in star_active and "'CN:" not in star_active,
+      "star_align embeds single quotes inside RG_LINE")
+check('run_star --outSAMattrRGline "ID:{sample}" "SM:{sample}"' in star_shell,
+      "star_align RG tags are not separate argv tokens")
+check('{config.star_index_legacy}' in star_shell,
+      "star_align index selection does not gate upgraded index on star_index_legacy")
+check("refs/star_index_upgraded" in by_name["star_genomegenerate"]["shell"],
+      "star_genomegenerate does not clear stale refs/star_index_upgraded")
+
+arc_mkref = by_name["cellrangerarc_mkref"]["shell"]
+check('GENOME_NAME="${REF_PATH##*/}"' in arc_mkref
+      and 'genome: ["{}"]' in arc_mkref
+      and 'genome: ["refs/' not in arc_mkref,
+      "cellrangerarc_mkref genome is not the plain basename of cellrangerarc_reference")
+check("basename" in readme,
+      "README does not document plain-name cellrangerarc mkref genome")
+vdj_shell = by_name["cellranger_mkvdjref"]["shell"]
+check('GENOME_NAME="cellranger_vdj_reference"' in vdj_shell
+      and '--genome="$GENOME_NAME"' in vdj_shell
+      and "--genome=refs/" not in vdj_shell,
+      "cellranger_mkvdjref does not pass a plain --genome folder name")
+
+check(meta.get("rating") != "live-verified",
+      "metadata.json claims live-verified despite no post-conversion live run")
+check("transitive" in toolchain.lower(),
+      "metadata installation.toolchain must document full transitive closure pinning")
+check("sample,multiplexed_sample_id,description" in readme,
+      "README does not document the cellranger multi barcode schema")
+check("BEAM" in readme and "not implemented" in readme,
+      "README does not document the BEAM fail-closed boundary")
+
+env_files = sorted(glob.glob(os.path.join(ROOT, "envs", "*.yaml")))
+for path in env_files:
+    text = open(path, encoding="utf-8").read()
+    check("# Full transitive closure:" in text,
+          "%s: missing full-closure marker" % os.path.basename(path))
+    n_pins = sum(1 for ln in text.splitlines()
+                 if ln.startswith("  - ") and "::" in ln and "=" in ln)
+    check(n_pins >= 10,
+          "%s: suspiciously small dependency list (%d pins; not full closure?)" % (
+              os.path.basename(path), n_pins))
 
 # Guard against strict-mode-hostile bare `[ ... ] && { ... }` statements.
 for name, rule in by_name.items():

@@ -15,6 +15,7 @@ import os
 import re
 import shutil
 import sys
+import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOG = os.path.join(ROOT, ".stub-calls.log")
@@ -65,6 +66,22 @@ def empty_if_injected(tool, subcommand=""):
 def die(msg):
     sys.stderr.write("stub: %s\n" % msg)
     sys.exit(1)
+
+
+def maybe_slow(tool, sub=""):
+    """Sleep when <control>/slow-<tool>[_<sub>] exists (concurrency tests)."""
+    names = [tool]
+    if sub:
+        names.insert(0, "%s_%s" % (tool, sub))
+    for key in names:
+        path = os.path.join(CONTROL, "slow-" + key)
+        if os.path.exists(path):
+            try:
+                seconds = float(open(path).read().strip() or "0.5")
+            except ValueError:
+                seconds = 0.5
+            time.sleep(max(0.0, min(seconds, 10.0)))
+            return
 
 
 def ensure_parent(path):
@@ -222,6 +239,7 @@ def cmd_simpleaf(args):
             die("simpleaf quant: whitelist missing: %s" % pl)
         if not has_flag(rest, "--anndata-out"):
             die("simpleaf quant: --anndata-out not passed (upstream passes it)")
+        maybe_slow("simpleaf", "quant")
         os.makedirs(os.path.join(out, "af_quant", "alevin"), exist_ok=True)
         text = ("STUB_QUANTS chemistry=%s index=%s r1=%s r2=%s resolution=%s pl=%s\n"
                 % (chem, idx, os.path.basename(r1), os.path.basename(r2), resolution, pl or ""))
@@ -245,8 +263,11 @@ def cmd_qcatch(args):
         die("qcatch: input missing alevin/quants.h5ad")
     if not has_flag(args, "--save_filtered_h5ad") or not has_flag(args, "--export_summary_table"):
         die("qcatch: expected --save_filtered_h5ad --export_summary_table")
-    write(os.path.join(out, "QCatch_report.html"), "<html>STUB_QCATCH chem=%s</html>\n" % chem)
-    write(os.path.join(out, "filtered_quants.h5ad"), "STUB_QH5AD chem=%s\n" % chem)
+    maybe_slow("qcatch")
+    write(os.path.join(out, "QCatch_report.html"),
+          "<html>STUB_QCATCH chem=%s input=%s</html>\n" % (chem, inp))
+    write(os.path.join(out, "filtered_quants.h5ad"),
+          "STUB_QH5AD chem=%s input=%s\n" % (chem, inp))
     write(os.path.join(out, "summary_table.csv"), "metric,value\ncells,800\n")
     record("qcatch", args, "chemistry=%s n_partitions=%s doublets=%s" % (
         chem, npart, "1" if has_flag(args, "--remove_doublets") else "0"))
@@ -300,26 +321,30 @@ def cmd_kb(args):
         for r in reads:
             if not os.path.exists(r):
                 die("kb count: read missing: %s" % r)
+        # Emit the EXACT real kb-python 0.28.2 output names per workflow:
+        # standard -> cells_x_genes.*, lamanno -> spliced.* + unspliced.*,
+        # nac -> cells_x_genes.{mature,nascent,ambiguous}.mtx (+ shared
+        # barcodes/genes). Never fabricate cells_x_genes.mtx for lamanno/nac,
+        # and never emit extra decoy .mtx files that would mask a wrong glob.
         for kind in ("counts_unfiltered", "counts_filtered"):
             d = os.path.join(outdir, kind)
             os.makedirs(d, exist_ok=True)
-            write(os.path.join(d, "cells_x_genes.mtx"), "%%MatrixMarket\n3 2 1\n")
-            write(os.path.join(d, "cells_x_genes.barcodes.txt"), "AAACCTGAGAAACCAT\n")
-            write(os.path.join(d, "cells_x_genes.genes.txt"), "gene1\n")
-            write(os.path.join(d, "a.mtx"), "%%MatrixMarket\n3 2 1\n")
-            write(os.path.join(d, "a.barcodes.txt"), "AAACCTGAGAAACCAT\n")
-            write(os.path.join(d, "a.genes.txt"), "gene1\n")
-        # velocity workflow files for mtx_to_h5ad_kallisto lamanno/nac
-        for kind in ("counts_unfiltered", "counts_filtered"):
-            d = os.path.join(outdir, kind)
             if wf == "lamanno":
                 for pre in ("spliced", "unspliced"):
-                    write(os.path.join(d, pre + ".mtx"), "%%MatrixMarket\n")
+                    write(os.path.join(d, pre + ".mtx"), "%%MatrixMarket\n3 2 1\n")
                     write(os.path.join(d, pre + ".barcodes.txt"), "AAACCTGAGAAACCAT\n")
                     write(os.path.join(d, pre + ".genes.txt"), "gene1\n")
             elif wf == "nac":
-                for pre in ("nascent", "ambiguous", "mature"):
-                    write(os.path.join(d, pre + ".mtx"), "%%MatrixMarket\n")
+                for part in ("mature", "nascent", "ambiguous"):
+                    write(os.path.join(d, "cells_x_genes.%s.mtx" % part), "%%MatrixMarket\n3 2 1\n")
+                write(os.path.join(d, "cells_x_genes.barcodes.txt"), "AAACCTGAGAAACCAT\n")
+                write(os.path.join(d, "cells_x_genes.genes.txt"), "gene1\n")
+            elif wf == "standard":
+                write(os.path.join(d, "cells_x_genes.mtx"), "%%MatrixMarket\n3 2 1\n")
+                write(os.path.join(d, "cells_x_genes.barcodes.txt"), "AAACCTGAGAAACCAT\n")
+                write(os.path.join(d, "cells_x_genes.genes.txt"), "gene1\n")
+            else:
+                die("kb count: unsupported workflow %r (stub emits standard/lamanno/nac)" % wf)
         write(os.path.join(outdir, "run_info.json"),
               json.dumps({"workflow": wf, "x": tech, "c1": c1 or "", "c2": c2 or ""}))
         record("kb", args, "sub=count workflow=%s tech=%s mem=%s c1=%s c2=%s threads=%s reads=%s" % (
@@ -359,7 +384,8 @@ def cmd_STAR(args):
     umilen = opt(args, "--soloUMIlen", default="")
     cellfilter = " ".join(opt_until_flag(args, "--soloCellFilter"))
     gtf = opt(args, "--sjdbGTFfile", default="")
-    rg = " ".join(opt_until_flag(args, "--outSAMattrRGline"))
+    rg_tokens = opt_until_flag(args, "--outSAMattrRGline")
+    rg = " ".join(rg_tokens)
     threads = opt(args, "--runThreadN", default="1")
     if not gdir or not os.path.isdir(gdir) or not os.path.exists(os.path.join(gdir, "Genome")):
         die("STAR: incomplete/missing genomeDir: %s" % gdir)
@@ -372,6 +398,20 @@ def cmd_STAR(args):
         die("STAR: whitelist missing: %s" % whitelist)
     if gtf and not os.path.exists(gtf):
         die("STAR: gtf missing: %s" % gtf)
+    if not rg_tokens:
+        die("STAR: --outSAMattrRGline missing")
+    rg_by_tag = {}
+    for tok in rg_tokens:
+        if "'" in tok or '"' in tok:
+            die("STAR: --outSAMattrRGline token contains a literal quote: %r" % tok)
+        m = re.match(r"^([A-Z][A-Z0-9]):(.+)$", tok)
+        if not m:
+            die("STAR: --outSAMattrRGline malformed token: %r" % tok)
+        if m.group(1) in rg_by_tag:
+            die("STAR: --outSAMattrRGline duplicate tag %s" % m.group(1))
+        rg_by_tag[m.group(1)] = m.group(2)
+    if not rg_by_tag.get("ID") or not rg_by_tag.get("SM"):
+        die("STAR: --outSAMattrRGline requires non-empty ID and SM tags: %r" % rg_tokens)
     if not prefix:
         die("STAR: --outFileNamePrefix missing")
     for sub in ("Gene/raw", "Gene/filtered"):
@@ -462,6 +502,8 @@ def cmd_cellranger(args):
         genes = opt(rest, "--genes")
         if not genome:
             die("cellranger %s: --genome missing" % sub)
+        if "/" in genome or genome in (".", ".."):
+            die("cellranger %s: --genome must be a plain folder name, got %r" % (sub, genome))
         if sub == "mkref":
             if not fasta or not os.path.exists(fasta) or not genes or not os.path.exists(genes):
                 die("cellranger mkref: fasta/genes missing")
@@ -505,15 +547,53 @@ def cmd_cellranger(args):
         lmem = opt(rest, "--localmem", default="")
         if not ident or not csv or not os.path.exists(csv):
             die("cellranger multi: missing id/csv")
+        maybe_slow("cellranger", "multi")
         text = open(csv).read()
+        lines = [ln.strip() for ln in text.splitlines()]
         # validate references referenced in the config exist
-        for line in text.splitlines():
+        for line in lines:
             if line.startswith("reference,"):
                 ref = line.split(",", 1)[1]
                 if not os.path.exists(ref):
                     die("cellranger multi: reference missing: %s" % ref)
+        if "[gene-expression]" not in lines or "[libraries]" not in lines:
+            die("cellranger multi: config missing [gene-expression]/[libraries]")
+        if "Antigen Capture" in text and "[antigen-specificity]" not in lines:
+            die("cellranger multi: BEAM Antigen Capture row requires [antigen-specificity] (not implemented upstream)")
+        lib_i = lines.index("[libraries]")
+        lib_rows = []
+        for ln in lines[lib_i + 1:]:
+            if not ln or ln.startswith("["):
+                break
+            lib_rows.append(ln)
+        if not lib_rows or lib_rows[0] != "fastq_id,fastqs,lanes,feature_types":
+            die("cellranger multi: bad [libraries] header: %r" % (lib_rows[:1],))
+        rows = [r.split(",") for r in lib_rows[1:]]
+        for row in rows:
+            if len(row) != 4:
+                die("cellranger multi: bad library row: %r" % (row,))
+        if not any(row[0] == ident and row[3] == "Gene Expression" for row in rows):
+            die("cellranger multi: config has no Gene Expression library row for id %s" % ident)
+        for row in rows:
+            fastq_id, fastq_dir = row[0], row[1]
+            for mate in ("R1", "R2"):
+                fq = os.path.join(fastq_dir, "%s_S1_L001_%s_001.fastq.gz" % (fastq_id, mate))
+                if not os.path.exists(fq):
+                    die("cellranger multi: staged FASTQ missing: %s" % fq)
+        if "[samples]" in lines:
+            if not any(row[3] == "Multiplexing Capture" for row in rows):
+                die("cellranger multi: [samples] present without a Multiplexing Capture library row")
+            s_i = lines.index("[samples]")
+            if s_i + 2 >= len(lines) or lines[s_i + 1] != "sample_id,cmo_ids,description":
+                die("cellranger multi: bad [samples] header: %r" % lines[s_i + 1:s_i + 2])
+            for ln in lines[s_i + 2:]:
+                if not ln or ln.startswith("["):
+                    break
+                cols = ln.split(",")
+                if len(cols) != 3 or not cols[0] or not cols[1]:
+                    die("cellranger multi: bad [samples] row: %r" % ln)
         outs = os.path.join(ident, "outs")
-        write(os.path.join(outs, "web_summary.html"), "<html>STUB_CR_MULTI</html>\n")
+        write(os.path.join(outs, "web_summary.html"), "<html>STUB_CR_MULTI id=%s</html>\n" % ident)
         per = os.path.join(outs, "per_sample_outs", ident, "count")
         write(os.path.join(per, "sample_filtered_feature_bc_matrix.h5"), "STUB_CR_MULTI_FILTERED\n")
         write(os.path.join(per, "sample_raw_feature_bc_matrix.h5"), "STUB_CR_MULTI_RAW\n")
@@ -544,7 +624,10 @@ def cmd_cellranger_arc(args):
         m = re.search(r'genome:\s*\["([^"]+)"\]', text)
         if not m:
             die("cellranger-arc mkref: config missing genome entry")
-        write(os.path.join(m.group(1), "reference.json"), '{"stub":"arc"}\n')
+        genome = m.group(1)
+        if "/" in genome or genome in (".", ".."):
+            die("cellranger-arc mkref: genome must be a plain folder name, got %r" % genome)
+        write(os.path.join(genome, "reference.json"), '{"stub":"arc"}\n')
         write(os.path.join(m.group(1), "fasta", "genome.fa"), "STUB_ARC_FASTA\n")
         record("cellranger-arc", args, "sub=mkref config=%s genome=%s" % (cfg, m.group(1)))
         return

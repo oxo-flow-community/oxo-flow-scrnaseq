@@ -3,14 +3,25 @@
 # 4.2.0 gunzip environment.yml pins. Also used by the port-added shell-only
 # rules collect_versions and workflow_summary (mkdir/cat), which have no
 # upstream container of their own.
+# Full transitive closure: every resolved package from the linux-64
+# solve is pinned (channel::name=version=build), not just top-level inputs;
+# verified by test/env_audit.py (exact-pin audit).
 name: gzip
 channels:
   - conda-forge
   - bioconda
 dependencies:
-  - conda-forge::coreutils=9.5
-  - conda-forge::grep=3.11
-  - conda-forge::gzip=1.13
-  - conda-forge::lbzip2=2.5
-  - conda-forge::sed=4.8
-  - conda-forge::tar=1.34
+  - conda-forge::_openmp_mutex=4.5=20_gnu
+  - conda-forge::bzip2=1.0.8=hda65f42_10
+  - conda-forge::coreutils=9.5=hd590300_0
+  - conda-forge::grep=3.11=h7af0fdc_3
+  - conda-forge::gzip=1.13=hd590300_0
+  - conda-forge::lbzip2=2.5=hb03c661_1
+  - conda-forge::libgcc=16.2.0=ha9f2e26_8
+  - conda-forge::libgcc-ng=16.2.0=h69a702a_8
+  - conda-forge::libgomp=16.2.0=he0feb66_8
+  - conda-forge::libiconv=1.18=h0cb94f2_3
+  - conda-forge::libzlib=1.3.2=hc0fcb76_4
+  - conda-forge::pcre2=10.44=hc749103_2
+  - conda-forge::sed=4.8=he412f7d_0
+  - conda-forge::tar=1.34=hb2e2bae_1
