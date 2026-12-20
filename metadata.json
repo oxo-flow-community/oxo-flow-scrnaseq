@@ -12,7 +12,7 @@
     "license": "MIT"
   },
   "created": "2026-08-15",
-  "updated": "2026-12-19",
+  "updated": "2026-12-20",
   "domain": "single-cell",
   "tags": [
     "single-cell",
@@ -99,14 +99,17 @@
     "gzip",
     "gawk",
     "python",
-    "scrublet"
+    "scrublet",
+    "coreutils",
+    "findutils"
   ],
-  "description": "Single-cell RNA-seq analysis from raw FASTQ reads to a final MultiQC report, on all six upstream aligner branches of nf-core/scrnaseq 4.2.0: simpleaf (default, matching upstream; index + quant + optional QCatch), kallisto/bustools (standard/lamanno/nac), STARsolo (incl. legacy iGenomes index upgrade), and the proprietary cellranger (count, or multi with per-modality GEX/VDJ/Ab/CRISPR/CMO via the metadata table; BEAM fails closed because upstream does not implement it) and cellrangerarc (multiome ATAC+GEX) branches, which fail fast with a clear diagnostic unless a licensed 10x Genomics binary is on PATH. All rules run from pinned content-addressed conda environments under envs/ (full transitive closure pinned, no Docker/Singularity). Shared downstream path: FastQC, mtx→h5ad conversion per aligner, CellBender ambient-RNA background removal (skipped for cellrangerarc, like upstream), sample-wise h5ad concatenation, optional Seurat/SingleCellExperiment export, workflow summary + methods description, MultiQC.",
+  "description": "Single-cell RNA-seq analysis from raw FASTQ reads to a final MultiQC report, on all six upstream aligner branches of nf-core/scrnaseq 4.2.0: simpleaf (default, matching upstream; index + quant + optional QCatch), kallisto/bustools (standard/lamanno/nac), STARsolo (incl. legacy iGenomes index upgrade), and the proprietary cellranger (count, or multi with per-modality GEX/VDJ/Ab/CRISPR/CMO via the metadata table; BEAM fails closed because upstream does not implement it) and cellrangerarc (multiome ATAC+GEX) branches, which fail fast with a clear diagnostic unless a licensed 10x Genomics binary is on PATH. All rules run from pinned content-addressed conda environments under envs/ (full transitive closure pinned, no Docker/Singularity). Shared downstream path: FastQC, mtx→h5ad conversion per aligner, CellBender ambient-RNA background removal (skipped for cellrangerarc, like upstream), sample-wise h5ad concatenation, optional Seurat/SingleCellExperiment export, workflow summary + methods description, MultiQC. Reference-prep checks fail closed, destructive configured reference paths are restricted to a dedicated refs/ child root, config/input/meta shell path expansions are quoted, STARsolo supports Gene and Gene Velocyto (separate argv tokens, non-empty Velocyto outputs and fail-closed rejection of unsupported features) with Velocyto layer alignment, and combined-h5ad sample metadata is joined without NaN.",
   "installation": {
     "engine": "oxo-flow >= 0.36.1 (conda environments, when-gated prebuilt-index handling and per-sample metadata placeholders; cellranger_multi metadata binding needs >= 0.17.0)",
     "toolchain": "conda environments — 15 content-addressed, exactly pinned specs in envs/ with the full transitive closure pinned per package (channel::name=version=build from the linux-64 solve; helper-bundle hashes embedded); no container backend required. Cell Ranger and cellranger-arc rules require proprietary licensed 10x binaries and fail fast with a diagnostic when absent (they are not conda packages and are not verified on a conda-only host).",
     "requirements": [
-      "reference genome FASTA, optionally gzipped (config.fasta, default refs/refdata.fa.gz; shipped synthetic fixture padded to 52 kb)",
+      "reference genome FASTA, optionally gzipped (config.fasta, default refs/refdata.fa.gz; shipped synthetic fixture padded to 52 kb); destructive reference output paths (transcriptome, cellrangerarc_reference) must resolve under the dedicated refs/ root (validated by scripts/safe_ref_path.py before rm -rf)",
+      "reference-prep rules fail closed: gunzip runs gzip -t and nonempty input/output checks; GTF filtering rejects empty/malformed inputs and zero matching feature lines and logs all sorted sequence IDs",
       "default aligner is simpleaf with protocol 10XV2 matching the shipped 10x v2 fixtures; other aligners via --arg aligner=... --arg protocol=...",
       "gene-annotation GTF, optionally gzipped (config.gtf, default refs/refdata.gtf.gz)",
       "raw FASTQ pair per sample: raw/<sample>_R1.fastq.gz and raw/<sample>_R2.fastq.gz (one pair per sample); for aligner=cellrangerarc five pre-named files per sample: raw/<sample>_{gex,atac}_S1_L001_R{1,2,3}_001.fastq.gz",

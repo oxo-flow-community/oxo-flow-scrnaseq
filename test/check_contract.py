@@ -303,10 +303,11 @@ check("refs/star_index_upgraded" in by_name["star_genomegenerate"]["shell"],
       "star_genomegenerate does not clear stale refs/star_index_upgraded")
 
 arc_mkref = by_name["cellrangerarc_mkref"]["shell"]
-check('GENOME_NAME="${REF_PATH##*/}"' in arc_mkref
+check('GENOME_NAME="${DEST##*/}"' in arc_mkref
       and 'genome: ["{}"]' in arc_mkref
-      and 'genome: ["refs/' not in arc_mkref,
-      "cellrangerarc_mkref genome is not the plain basename of cellrangerarc_reference")
+      and 'genome: ["refs/' not in arc_mkref
+      and "safe_ref_path.py" in arc_mkref,
+      "cellrangerarc_mkref genome/safe-path guard wrong")
 check("basename" in readme,
       "README does not document plain-name cellrangerarc mkref genome")
 vdj_shell = by_name["cellranger_mkvdjref"]["shell"]
@@ -314,6 +315,96 @@ check('GENOME_NAME="cellranger_vdj_reference"' in vdj_shell
       and '--genome="$GENOME_NAME"' in vdj_shell
       and "--genome=refs/" not in vdj_shell,
       "cellranger_mkvdjref does not pass a plain --genome folder name")
+
+
+# Scientific-audit contract checks (metadata, STAR Velocyto, reference prep,
+# deterministic ordering, destructive-path guards, quoting, effective resources).
+concat_src = read("scripts/concat_h5ad.py")
+check('replace("_matrix.h5ad", "")' not in concat_src,
+      "concat_h5ad still strips only _matrix.h5ad (input_type suffix remains)")
+check("sample_from_path" in concat_src and "missing from samplesheet" in concat_src
+      and "sorted({" in concat_src,
+      "concat_h5ad missing clean sample-id derivation / missing-sample fail-closed / sorted metadata")
+kal_src = read("scripts/mtx_to_h5ad_kallisto.py")
+check("list(set(" not in kal_src and "sorted(set(" in kal_src,
+      "mtx_to_h5ad_kallisto still has nondeterministic list(set(...)) ordering")
+star_script = read("scripts/mtx_to_h5ad_star.py")
+check('f"velocyto_{input}"' not in star_script and "Velocyto" in star_script
+      and "velocyto_%s" in star_script and 'layers[matrix]' in star_script,
+      "mtx_to_h5ad_star Velocyto path mapping/layer attachment missing")
+check("state_genes = set(adata_state.var_names.astype(str))" in star_script
+      and "missing_genes = [g for g in gene_ids if g not in state_genes]" in star_script
+      and "if g not in set(adata_state.var_names" not in star_script,
+      "mtx_to_h5ad_star rebuilds the feature set per gene (O(G^2) regression)")
+filter_src = read("scripts/filter_gtf_for_genes_in_genome.py")
+check('"All sequence IDs from GTF: " + ", ".join(sorted(seq_names_in_gtf))' in filter_src
+      and 'sorted(seq_names_in_gtf)' in filter_src,
+      "filter_gtf logging does not report all sorted GTF sequence IDs")
+check("no GTF feature lines matched" in filter_src and "empty" in filter_src.lower()
+      and "malformed GTF" in filter_src,
+      "filter_gtf does not fail closed on zero-match/empty/malformed inputs")
+check('--soloFeatures "{config.star_feature}"' not in star_shell
+      and 'read -r -a SOLO_FEATURES <<< "{config.star_feature}"' in star_shell
+      and '--soloFeatures "${SOLO_FEATURES[@]}"' in star_shell,
+      "star_align does not pass --soloFeatures as separate argv tokens")
+check('case "{config.star_feature}" in' in star_shell
+      and '"Gene") NEEDS_VELOCYTO=0' in star_shell
+      and '"Gene Velocyto") NEEDS_VELOCYTO=1' in star_shell
+      and '"Velocyto")' in star_shell
+      and "unsupported star_feature value" in star_shell
+      and "Gene|GeneFull|Velocyto" not in star_shell,
+      "star_align does not restrict star_feature to Gene/Gene Velocyto with fail-closed errors")
+check("for f in barcodes.tsv features.tsv ambiguous.mtx spliced.mtx unspliced.mtx" in star_shell
+      and '[ -s "$SOLO/Velocyto/$sub/$f" ]' in star_shell
+      and "Velocyto output file missing or empty" in star_shell,
+      "star_align Velocyto check does not require non-empty output files")
+check('"--soloFeatures was split"' not in read("test/run_branches.py")
+      and '"GeneFull"' in read("test/run_branches.py")
+      and '"Velocyto", "GeneFull", "SJ"' in read("test/run_branches.py")
+      and "empty-velocyto" in read("test/stub_tools.py"),
+      "STAR unsupported-feature / empty-Velocyto branch tests missing")
+check('"--soloFeatures was split"' not in read("test/run_branches.py"),
+      "run_branches still asserts the wrong one-token --soloFeatures form")
+for g in ("gunzip_fasta", "gunzip_gtf"):
+    sh = by_name[g]["shell"]
+    check("gzip -t" in sh and '[ -s "$IN" ]' in sh and '[ -s "$TMP_OUT" ]' in sh,
+          "%s lacks gzip -t / nonempty input/output fail-closed checks" % g)
+check('[ -s "$IN" ]' in by_name["gtf_source_fix"]["shell"]
+      and '[ -s "$TMP_OUT" ]' in by_name["gtf_source_fix"]["shell"],
+      "gtf_source_fix lacks input/output nonempty guard")
+mkr_shell = by_name["cellranger_mkref"]["shell"]
+check("safe_ref_path.py" in mkr_shell and '"$TRANS_DEST"' in mkr_shell
+      and "rm -rf mkref_cellranger_reference cellranger_reference {config.transcriptome}" not in mkr_shell,
+      "cellranger_mkref deletes an unvalidated config.transcriptome path")
+check("{config.transcriptome}" not in mkr_shell.split("rm -rf", 1)[1].splitlines()[0],
+      "cellranger_mkref rm -rf line still interpolates raw config.transcriptome")
+check("SAFE_REF_HELPER" in arc_mkref and 'rm -rf "$DEST"' in arc_mkref,
+      "cellrangerarc_mkref does not guard DEST with safe_ref_path")
+fastqc_shell = by_name["fastqc"]["shell"]
+check("{memory}" not in fastqc_shell and "{threads}" not in fastqc_shell
+      and "{effective_memory_mb}" in fastqc_shell and "{effective_threads}" in fastqc_shell,
+      "fastqc still uses declared resources instead of effective_threads/effective_memory_mb")
+check("--nthreads {threads}" not in arc_mkref
+      and "--nthreads {effective_threads}" in arc_mkref,
+      "cellrangerarc_mkref still uses declared threads")
+check("real_scripts_test.py" in read("test/run.sh")
+      and "requirements-real.txt" in read(".github/workflows/ci.yml"),
+      "real h5ad semantic tests are not wired into run.sh/CI")
+check("test_star_velocyto_scale" in read("test/real_scripts_test.py")
+      and "n_features = 25000" in read("test/real_scripts_test.py"),
+      "25k-feature STAR Velocyto performance regression test missing")
+# No bare unquoted placeholder in shell code (workflow_summary is an HTML heredoc).
+for name, rule in by_name.items():
+    if name == "workflow_summary":
+        continue
+    for lineno, ln in enumerate(rule.get("shell", "").splitlines(), 1):
+        if ln.lstrip().startswith("#"):
+            continue
+        for m in re.finditer(r"\{(?:config\.[A-Za-z0-9_]+(?:\[[0-9]+\])?|input(?:\[[0-9]+\])?|meta\.[A-Za-z0-9_]+)\}", ln):
+            before = ln[:m.start()]
+            if len(re.findall(r'(?<!\\)"', before)) % 2 == 0:
+                check(False, "%s:%d: unquoted placeholder %s: %s" % (name, lineno, m.group(0), ln.strip()[:120]))
+                break
 
 check(meta.get("rating") != "live-verified",
       "metadata.json claims live-verified despite no post-conversion live run")

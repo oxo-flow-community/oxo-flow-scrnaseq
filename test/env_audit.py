@@ -37,11 +37,29 @@ HELPER_BUNDLES = {
     "envs/proprietary.yaml": [
         "scripts/cellranger_multi_barcodes.py",
         "scripts/cleanup_scratch.sh",
+        "scripts/safe_ref_path.py",
     ],
     "envs/simpleaf.yaml": ["scripts/cleanup_scratch.sh"],
     "envs/qcatch.yaml": ["scripts/cleanup_scratch.sh"],
     "envs/star_align.yaml": ["scripts/cleanup_scratch.sh"],
     "envs/cellbender.yaml": ["scripts/cleanup_scratch.sh"],
+}
+
+# Shell utilities used by rule shells must be provided by the env, not assumed
+# from the host PATH (realpath/mktemp/readlink are coreutils; find is findutils).
+REQUIRED_PACKAGES = {
+    "envs/fastqc.yaml": ["coreutils"],
+    "envs/gawk.yaml": ["coreutils"],
+    "envs/gzip.yaml": ["coreutils"],
+    "envs/kb-python.yaml": ["coreutils"],
+    "envs/multiqc.yaml": ["coreutils"],
+    "envs/proprietary.yaml": ["coreutils"],
+    "envs/python.yaml": ["coreutils"],
+    "envs/qcatch.yaml": ["coreutils"],
+    "envs/simpleaf.yaml": ["coreutils"],
+    "envs/star_align.yaml": ["coreutils", "findutils"],
+    "envs/star_genomegenerate.yaml": ["coreutils"],
+    "envs/cellbender.yaml": ["coreutils"],
 }
 
 # Exact conda pins only: [channel::]name=version[=build]. Version/build must be
@@ -150,6 +168,10 @@ for path in env_files:
             fail(f"{rel}: pip subsection present; all deps must be exact conda pins")
         elif not PIN_RE.match(dep):
             fail(f"{rel}: dependency is not an exact conda pin: {dep!r}")
+    dep_names = {d.split("::")[-1].split("=")[0] for d in deps}
+    for pkg in REQUIRED_PACKAGES.get(rel, []):
+        if pkg not in dep_names:
+            fail(f"{rel}: missing required shell utility package {pkg!r}")
 for rel in sorted(used_envs - seen_envs):
     fail(f"{rel}: referenced env spec not found")
 

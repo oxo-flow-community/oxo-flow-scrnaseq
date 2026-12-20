@@ -81,7 +81,12 @@ cd oxo-flow-scrnaseq
   gzipped) — defaults `refs/refdata.fa.gz` and `refs/refdata.gtf.gz`. The Cell
   Ranger reference is built from them by the workflow into
   `refs/cellranger_reference` unless you set `build_cellranger_index = false`
-  and point `transcriptome` at a pre-built index.
+  and point `transcriptome` at a pre-built index. Every destructive reference
+  output path (`transcriptome`, `cellrangerarc_reference`) must be a dedicated
+  child directory under `refs/`; `scripts/safe_ref_path.py` rejects empty, `/`,
+  `refs` itself, and any path resolving outside `refs/` before `rm -rf`.
+  Reference-prep rules fail closed on missing/empty/truncated/corrupt inputs
+  and never publish an empty GTF or FASTA.
 - **Sample data**: one raw 10x FASTQ pair per sample as
   `raw/<sample>_R1.fastq.gz` / `raw/<sample>_R2.fastq.gz` (one pair per sample),
   plus a `samplesheet.csv` with columns `sample,fastq_1,fastq_2,protocol,expected_cells`
@@ -164,7 +169,8 @@ oxo-flow run main.oxoflow -t multiqc --samples first:2
   `simpleaf_index` (pre-built simpleaf index dir), `kallisto_index` (pre-built
   `kb_ref_out.idx`; prebuilt mode requires `txp2gene`, mirroring upstream's
   assert), `star_index` (pre-built STAR index dir), `cellrangerarc_reference`
-  (pre-built cellranger-arc reference). The corresponding build rule is skipped
+  (pre-built cellranger-arc reference; when the build rule runs, its output
+  path must be a child of `refs/`). The corresponding build rule is skipped
   and the run rules fail fast with a clear message if the path is absent.
 - **Reference chain** (defaults shown): `fasta=refs/refdata.fa.gz` →
   `fasta_prepared=refs/refdata.fa` → `gtf_filtered=refs/refdata_genes.gtf` →
@@ -174,7 +180,7 @@ oxo-flow run main.oxoflow -t multiqc --samples first:2
   `simpleaf` (index from `fasta`+`gtf`, or from `transcript_fasta` which
   requires `txp2gene`; `skip_qcatch`, `simpleaf_umi_resolution`, `remove_doublets`,
   `qcatch_n_partitions`); `kallisto` (`kb_workflow` = standard/lamanno/nac,
-  `kb_t1c`/`kb_t2c` overrides); `star` (`star_feature` → `--soloFeatures`,
+  `kb_t1c`/`kb_t2c` overrides); `star` (`star_feature` supports exactly `Gene` or `Gene Velocyto` → separate `--soloFeatures` argv tokens; other STARsolo features and standalone `Velocyto` fail fast before STAR runs,
   `star_index_legacy` = upgrade a legacy iGenomes 2.6.x index,
   `star_ignore_sjdbgtf`, `seq_center` → `--outSAMattrRGline CN`);
   `cellrangerarc` (`cellrangerarc_config` = optional mkref config json,
@@ -252,22 +258,28 @@ apptainer): `aligner = cellranger`, `simpleaf`, `kallisto`, `star` (10X) and
 environments, all 15 env specs solve for linux-64 (glibc 2.17), `validate`/
 `lint`/`dry-run`/`debug` pass on oxo-flow v0.36.1, and `test/run.sh` executes
 every feasible aligner, multiome-stub, QC, failure/rerun and mutation branch
-offline with deterministic boundary stubs (see [Test](#test)). That offline
-suite is **not** a substitute for a live bench run: no post-conversion live
-run is claimed here, the proprietary Cell Ranger branches remain unverified
-on a conda-only host, and `star_feature = "Velocyto"`/STAR `smartseq` branches
-gate off h5ad conversion exactly where upstream emits no Gene matrices.
+offline with deterministic boundary stubs plus real semantic/numeric tests of
+the h5ad/GTF/path helper scripts (see [Test](#test)). The pre-audit merged
+head passed a 24/24-job live run on the bench host; the scientific-audit fixes
+in this revision are verified by the offline executed suite and still require
+a fresh live run before being claimed live-verified. The proprietary Cell
+Ranger branches remain unverified on a conda-only host. STAR `star_feature`
+supports `Gene` and `Gene Velocyto`; unsupported combinations (`GeneFull`,
+`SJ`, `GeneFull_*`, standalone `Velocyto`) fail closed before STAR runs, and
+STAR `smartseq`/unsupported-feature gates skip the Gene-matrix conversion
+chain. Velocyto layers are attached when `Gene Velocyto` is requested and the
+non-empty `Solo.out/Velocyto/{raw,filtered}` files are present.
 
 | Upstream process/rule | oxo-flow rule | Tool (version) | Notes |
 |---|---|---|---|
 | `PIPELINE_INITIALISATION` (samplesheet check) | sample source + `config.samplesheet` | — | Samplesheet (`sample, fastq_1, fastq_2, protocol, expected_cells`) maps to `[[sample_groups]]`; `expected_cells` column → `config.expected_cells`; per-sample `protocol` column is informational (chemistry comes from `--protocol`). Schema checks are enforced by the port's fixtures + README contract. |
-| `FASTQC` | `fastqc` | fastqc 0.12.1 | Same command and staging (`<sample>_{1,2}.fastq.gz` links to the raw pairs), hardened to be idempotent on rerun and fail closed on missing inputs/outputs; `fastqc --quiet --threads N --memory <12G/N clamped 100-10000>`. Published under `results/fastqc/` (upstream default publishDir). `--memory` computed in-shell from the process_low 12G/2 cpus. |
-| `GUNZIP` (as `GUNZIP_FASTA`) | `gunzip_fasta` | gzip 1.13 | Identical command (`gzip -cd <fasta> > <out>`). Runs only when `config.fasta_gz` (upstream decides by `.endsWith('.gz')` at runtime — port uses an explicit flag, see Gotchas). |
-| `GUNZIP` (as `GUNZIP_GTF`) | `gunzip_gtf` | gzip 1.13 | Same as above for the GTF. |
-| `GTF_GENE_FILTER` | `gtf_gene_filter` | python 3.9.5 | Same bundled script `filter_gtf_for_genes_in_genome.py`, same flags (`--gtf --fasta -o`); output name `<fasta_stem>_genes.gtf` is `config.gtf_filtered`. Ordered after the conditional `gunzip_*` producers. |
-| `GAWK` (as `GTF_SOURCE_FIX`) | `gtf_source_fix` | gawk 5.3.1 | Same awk program (`FS=OFS="\t"`, source-field spaces→underscores, output suffix `gtf`). Off by default, exactly like upstream (only fires for iGenomes entries flagged `gtf_source_has_spaces`). |
+| `FASTQC` | `fastqc` | fastqc 0.12.1 | Same command and staging (`<sample>_{1,2}.fastq.gz` links to the raw pairs), hardened to be idempotent on rerun and fail closed on missing inputs/outputs; `fastqc --quiet --threads <effective_threads> --memory <effective_memory_mb/effective_threads clamped 100-10000>`. Published under `results/fastqc/` (upstream default publishDir). `--memory` computed in-shell from effective (scheduler-clamped) resources, never declared ones. |
+| `GUNZIP` (as `GUNZIP_FASTA`) | `gunzip_fasta` | gzip 1.13 | Same decompression, hardened fail-closed: quoted paths, nonempty input check, `gzip -t` integrity test, atomic temp-file decompression, nonempty output check. Runs only when `config.fasta_gz` (upstream decides by `.endsWith('.gz')` at runtime — port uses an explicit flag, see Gotchas). |
+| `GUNZIP` (as `GUNZIP_GTF`) | `gunzip_gtf` | gzip 1.13 | Same hardened decompression as above for the GTF. |
+| `GTF_GENE_FILTER` | `gtf_gene_filter` | python 3.9.5 | Same bundled script `filter_gtf_for_genes_in_genome.py`, same flags (`--gtf --fasta -o`); output name `<fasta_stem>_genes.gtf` is `config.gtf_filtered`. Hardened fail-closed: rejects missing/empty FASTA or GTF, malformed GTF lines, zero feature lines and zero matching lines; writes atomically and logs all sorted GTF sequence IDs (not the last parsed line). Ordered after the conditional `gunzip_*` producers. |
+| `GAWK` (as `GTF_SOURCE_FIX`) | `gtf_source_fix` | gawk 5.3.1 | Same awk program (`FS=OFS="\t"`, source-field spaces→underscores, output suffix `gtf`), with quoted paths, nonempty input/output checks and atomic temporary output. Off by default, exactly like upstream (only fires for iGenomes entries flagged `gtf_source_has_spaces`). |
 | `CELLRANGER_MKGTF` | `cellranger_mkgtf` | cellranger 10.0.0 (proprietary) | Same command incl. the three `--attribute=gene_biotype:` filters. Runs when `build_cellranger_index=true` **or** when `cellranger_multi` needs a VDJ reference build (`cellranger_multi=true`, no `cellranger_multi_vdj_reference`, `skip_cellrangermulti_vdjref=false`), so a prebuilt GEX reference with `build_cellranger_index=false` still builds the GTF consumed by `cellranger_mkvdjref` (upstream condition). Fails fast with a clear diagnostic when no licensed `cellranger` binary is on PATH. |
-| `CELLRANGER_MKREF` | `cellranger_mkref` | cellranger 10.0.0 (proprietary) | Same command (`--genome=cellranger_reference --fasta=… --genes=… --localcores --localmem --nthreads`), then the built directory is relocated to `config.transcriptome` (default `refs/cellranger_reference`). `--localmem` auto-sizing is portable (`/proc/meminfo` when present, else effective memory). Fails fast without the licensed binary. |
+| `CELLRANGER_MKREF` | `cellranger_mkref` | cellranger 10.0.0 (proprietary) | Same command (`--genome=cellranger_reference --fasta=… --genes=… --localcores --localmem --nthreads`), then the built directory is relocated to `config.transcriptome` (default `refs/cellranger_reference`). `config.transcriptome` is validated by `scripts/safe_ref_path.py` as a dedicated child of `refs/` before any `rm -rf`; `--localmem` auto-sizing is portable (`/proc/meminfo` when present, else effective memory). Fails fast without the licensed binary. |
 | `CELLRANGER_COUNT` | `cellranger_count` | cellranger 10.0.0 (proprietary) | Same command with upstream `getProtocol(aligner=cellranger)` mapping (`auto`→`auto`, 10XV1-4→`SC3Pv1`-`SC3Pv4`, unrecognized values passed through with a warning) — never raw `10XV2`. Each sample runs in a per-instance `mktemp -d` scratch (absolute `TMPDIR` required, EXIT trap cleanup): reads staged under `$WORK/fastq_all/<sample>_S1_L001_R{1,2}_001.fastq.gz`, `cellranger count --id <sample> --sample <sample> --fastqs "$WORK/fastq_all" --transcriptome <abs> --localcores … --localmem … --chemistry "$CHEM" --create-bam <bool>` + `--expect-cells` when set. The outs tree is verified (raw/filtered h5 + web_summary) then relocated to `results/<aligner>/count/<sample>/outs/` (upstream publishDir `outdir/cellranger/count`). Skipped when `cellranger_multi = true`. Fails fast without the licensed binary; multi-lane samples are not represented (one pair per sample). |
 | `CELLRANGER_MKVDJREF` | `cellranger_mkvdjref` | cellranger 10.0.0 | Same command, with `--genome=cellranger_vdj_reference` as a PLAIN folder name (upstream `reference_name`, not a path), run from a per-instance `mktemp -d` scratch with absolute `--fasta`/`--genes`, then the built folder is moved to `refs/cellranger_vdj_reference/`; an EXIT trap cleans the scratch. Runs only when `cellranger_multi = true` and no `cellranger_multi_vdj_reference` is set and `skip_cellrangermulti_vdjref = false` — mirrors the upstream `if (!cellranger_vdj_index && !params.skip_cellrangermulti_vdjref)` gate. Its `{config.gtf_mkgtf}` input keeps `cellranger_mkgtf` scheduled even when `build_cellranger_index=false` and a prebuilt GEX reference is used. Output at `refs/cellranger_vdj_reference/`. |
 | `CELLRANGER_MULTI` | `cellranger_multi` | cellranger 10.0.0 (proprietary) | Same module (`cellranger multi --id <sample> --csv=<config.csv> --localcores … --localmem …`, `TENX_DISABLE_TELEMETRY` set): each sample runs in its own `mktemp -d` scratch (EXIT trap cleanup): per-modality reads staged under `$WORK/fastq_all/<modality>/` with Cell Ranger naming, config.csv assembled under `$WORK` with `[gene-expression]` (reference/chemistry/create-bam), `[vdj]`, `[feature]` and `[libraries]` rows per present modality, and `[samples]` when CMO FASTQs are present via `scripts/cellranger_multi_barcodes.py` (documented schema `sample,multiplexed_sample_id,description[,cmo_ids]` mapped to `sample_id,cmo_ids,description`); no blank separator lines are written, matching upstream's blank-line stripping. BEAM/Antigen Capture FASTQs fail closed because nf-core/scrnaseq 4.2.0 does not implement BEAM panels or the `[antigen-specificity]` section; half-filled modality pairs also fail closed. GEX reference is checked at runtime (not a static input) so a prebuilt `cellranger_multi_gex_reference` works with `build_cellranger_index=false`; in that mode VDJ FASTQs without an override still build the GTF + VDJ reference (`cellranger_mkgtf` is gated on the VDJ build too). Declares web_summary + per_sample_outs raw/filtered h5. outs tree relocated to `results/<aligner>/multi/<sample>/outs/`. Upstream's `groupTuple` + EMPTY-file injection is replaced by the metadata table (see [Cell Ranger multi mode](#cell-ranger-multi-mode)). Fails fast without the licensed binary. |
@@ -278,14 +290,14 @@ gate off h5ad conversion exactly where upstream emits no Gene matrices.
 | `KALLISTOBUSTOOLS_COUNT` | `kallistobustools_count` | kb-python 0.28.2 | Same command (`kb count -t … -i … -g … [-c1 …] [-c2 …] -x <technology> --workflow <kb_workflow> --filter -o <sample>.count -m <max(1, memory.toGiga()-1)>G reads`); technology mapping for 10XV1-4/DROPSEQ/SMARTSEQ mirrors upstream, memory clamped to >= 1G. Declares the whole `results/kallisto/<sample>.count/` directory as the producer contract; the shell validates the exact real kb-python 0.28.2 filenames per `--workflow` in `counts_unfiltered` and (for barcoded protocols) `counts_filtered`: standard `cells_x_genes.{mtx,barcodes.txt,genes.txt}`; lamanno `spliced.{mtx,barcodes.txt,genes.txt}` + `unspliced.{mtx,barcodes.txt,genes.txt}`; nac `cells_x_genes.{mature,nascent,ambiguous}.mtx` + `cells_x_genes.{barcodes.txt,genes.txt}` (no fabricated `cells_x_genes.mtx` for lamanno/nac); stale count dirs are cleared before rerun. |
 | `STAR_GENOMEGENERATE` | `star_genomegenerate` | star 2.7.11b, samtools 1.21, gawk 5.1.0 | Same command: `samtools faidx` + gawk SAindexNbases heuristic from the `.fai` (14 cap), `--runMode genomeGenerate --genomeDir … --genomeFastaFiles … --sjdbGTFfile … --runThreadN … --genomeSAindexNbases … --limitGenomeGenerateRAM <memory-100000000>`. Output under `refs/star_index/`; a fresh build also removes any stale `refs/star_index_upgraded/` so it cannot shadow the new index. |
 | `STAR_GENOMEPARAMS_UPGRADE` | `star_genomeparams_upgrade` | coreutils 9.5, gawk 5.3.1 | Same script: symlink the legacy index files, awk-rewrite `genomeParameters.txt` (versionGenome 20201 → 2.7.4a, append genomeType/Full + genomeTransformType/None + genomeTransformVCF/-), move to `refs/star_index_upgraded/`. Fires only when `star_index` is set and `star_index_legacy=true` (upstream `isStarIndexLegacy`). |
-| `STAR_ALIGN` | `star_align` | star 2.7.10b | Same command: reads passed REVERSE first, `--readFilesCommand zcat --runDirPerm All_RWX --outWigType bedGraph --twopassMode Basic --outSAMtype BAM SortedByCoordinate --limitBAMsortRAM <memory bytes>`, `--soloCBwhitelist` with `.gz`→uncompress staged in a private `mktemp -d` scratch as `whitelist_<protocol>.txt` (dropseq/smartseq get `--soloCBwhitelist None`), `--soloType`/`--soloUMIlen` per protocol (10XV1/2→10, 10XV3/4→12, dropseq/smartseq→none), `--soloCellFilter CellRanger2.2 <expected_cells> 0.99 10` when set, quoted `--soloFeatures "<star_feature>"` (+Velocyto publish rename). STAR runs in the private scratch (files moved into a freshly cleared `results/star/<sample>/`), Solo.out tsv/mtx are gzipped, BAM kept only when `save_align_intermeds=true`. Index selection: explicit `star_index` (using the upgraded `refs/star_index_upgraded/star` only when `star_index_legacy=true`) > built `refs/star_index/star`; a stale upgraded directory never shadows an explicit or built index. `--outSAMattrRGline` tags are passed as separate argv tokens (`ID:<sample>`, optional `CN:<seq_center>`, `SM:<sample>`) with no literal quotes. The per-instance scratch is removed by an EXIT trap on success and failure. |
+| `STAR_ALIGN` | `star_align` | star 2.7.10b | Same command: reads passed REVERSE first, `--readFilesCommand zcat --runDirPerm All_RWX --outWigType bedGraph --twopassMode Basic --outSAMtype BAM SortedByCoordinate --limitBAMsortRAM <memory bytes>`, `--soloCBwhitelist` with `.gz`→uncompress staged in a private `mktemp -d` scratch as `whitelist_<protocol>.txt` (dropseq/smartseq get `--soloCBwhitelist None`), `--soloType`/`--soloUMIlen` per protocol (10XV1/2→10, 10XV3/4→12, dropseq/smartseq→none), `--soloCellFilter CellRanger2.2 <expected_cells> 0.99 10` when set, `--soloFeatures` passed as separate argv tokens (`Gene Velocyto` → two tokens; STAR 2.7 rejects one combined token), with `star_feature` validated to exactly `Gene` or `Gene Velocyto` before STAR runs (unsupported `GeneFull`/`SJ`/`GeneFull_*` and standalone `Velocyto` fail fast with explicit diagnostics), plus Velocyto output publish rename (`raw`/`filtered` → `velocyto_raw`/`velocyto_filtered`) and non-empty file checks (`barcodes.tsv`, `features.tsv`, `ambiguous.mtx`, `spliced.mtx`, `unspliced.mtx`) when Velocyto was requested. STAR runs in the private scratch (files moved into a freshly cleared `results/star/<sample>/`), Solo.out tsv/mtx are gzipped, BAM kept only when `save_align_intermeds=true`. Index selection: explicit `star_index` (using the upgraded `refs/star_index_upgraded/star` only when `star_index_legacy=true`) > built `refs/star_index/star`; a stale upgraded directory never shadows an explicit or built index. `--outSAMattrRGline` tags are passed as separate argv tokens (`ID:<sample>`, optional `CN:<seq_center>`, `SM:<sample>`) with no literal quotes. The per-instance scratch is removed by an EXIT trap on success and failure. |
 | `CELLRANGERARC_MKGTF` | `cellrangerarc_mkgtf` | cellranger-arc 2.0.2 (proprietary) | Same command as upstream (`cellranger-arc mkgtf` with the three biotype filters). Runs only when `build_cellranger_index=true`; fails fast without the licensed binary. |
-| `CELLRANGERARC_MKREF` | `cellrangerarc_mkref` | cellranger-arc 2.0.2 (proprietary) | Same flow: per-instance `mktemp -d` scratch (EXIT trap cleanup) and an auto-generated mkref config json whose `genome` is the PLAIN basename of `cellrangerarc_reference` (no slash), honoring a non-default reference path — e.g. default `refs/cellrangerarc_reference` → `genome: ["cellrangerarc_reference"]`; absolute `input_fasta`/`input_gtf` paths. A user `cellrangerarc_config` is copied as config (its genome name must match the reference basename); then `cellranger-arc mkref --config="$WORK/config" --nthreads …`, the built genome folder is moved to the declared reference path, and `reference.json` is verified after publish. `cellrangerarc_reference` can point at an existing reference to skip building. Fails fast without the licensed binary. |
+| `CELLRANGERARC_MKREF` | `cellrangerarc_mkref` | cellranger-arc 2.0.2 (proprietary) | Same flow: per-instance `mktemp -d` scratch (EXIT trap cleanup) and an auto-generated mkref config json whose `genome` is the PLAIN basename of `cellrangerarc_reference` (no slash), honoring a non-default reference path — e.g. default `refs/cellrangerarc_reference` → `genome: ["cellrangerarc_reference"]`; absolute `input_fasta`/`input_gtf` paths. `cellrangerarc_reference` is validated by `scripts/safe_ref_path.py` as a dedicated child of `refs/` before any `rm -rf`; a user `cellrangerarc_config` is copied as config (its genome name must match the reference basename); then `cellranger-arc mkref --config="$WORK/config" --nthreads <effective_threads>`, the built genome folder is moved to the declared reference path, and `reference.json` is verified after publish. `cellrangerarc_reference` can point at an existing reference to skip building. Fails fast without the licensed binary. |
 | `CELLRANGERARC_COUNT` | `cellrangerarc_count` | cellranger-arc 2.0.2 (proprietary) | Same flow with private per-sample `mktemp -d` scratch: fastqs staged under `$WORK/fastqs/`, 2-row `lib.csv` (Gene Expression / Chromatin Accessibility), `cellranger-arc count --id=<sample> --libraries=… --reference=<abs> --localcores … --localmem … [--expect-cells]`, outputs verified then relocated to `results/<aligner>/count/<sample>/outs/`. Fails fast without the licensed binary. Deviation: the upstream samplesheet's `sample_type`/`fastq_barcode` columns are replaced by a fixed file-naming contract. |
-| `MTX_TO_H5AD` | `mtx_to_h5ad_{raw,filtered,multi_raw,multi_filtered,simpleaf,kallisto_raw,kallisto_filtered,star_raw,star_filtered}` | scanpy 1.10.2 / pandas / anndata | Same template scripts per aligner (`mtx_to_h5ad_cellranger.py` — read_10x_h5, also used for cellrangerarc and the multi branch exactly like upstream's `(input_aligner in ['cellranger','cellrangerarc','cellrangermulti']) ? 'cellranger' : input_aligner`; `mtx_to_h5ad_simpleaf.py`; `mtx_to_h5ad_kallisto.py` with standard/lamanno/nac branches; `mtx_to_h5ad_star.py` incl. the Velocyto layer code, dead upstream, kept verbatim), one rule per aligner×input_type; the multi branch reads the per-sample count h5s from `per_sample_outs/<sample>/count/` (upstream `CELLRANGER_MULTI` emits the same files under `count/`). Raw/filtered gating mirrors the upstream channels: simpleaf emits only raw (upstream hardcodes `unfiltered-pl`); star/kallisto filtered conversions skip for protocols without a whitelist (dropseq/smartseq) — the upstream filtered dirs don't exist there. |
+| `MTX_TO_H5AD` | `mtx_to_h5ad_{raw,filtered,multi_raw,multi_filtered,simpleaf,kallisto_raw,kallisto_filtered,star_raw,star_filtered}` | scanpy 1.10.2 / pandas / anndata | Same template scripts per aligner (`mtx_to_h5ad_cellranger.py` — read_10x_h5, also used for cellrangerarc and the multi branch exactly like upstream's `(input_aligner in ['cellranger','cellrangerarc','cellrangermulti']) ? 'cellranger' : input_aligner`; `mtx_to_h5ad_simpleaf.py`; `mtx_to_h5ad_kallisto.py` with standard/lamanno/nac branches; `mtx_to_h5ad_star.py`, which resolves `Solo.out/Velocyto/velocyto_{raw,filtered}` (the renamed STAR Solo Velocyto dirs; Gene-only runs attach no layers) and attaches shape-checked `ambiguous`/`spliced`/`unspliced` layers aligned to Gene barcodes/features), one rule per aligner×input_type; the multi branch reads the per-sample count h5s from `per_sample_outs/<sample>/count/` (upstream `CELLRANGER_MULTI` emits the same files under `count/`). Raw/filtered gating mirrors the upstream channels: simpleaf emits only raw (upstream hardcodes `unfiltered-pl`); star/kallisto filtered conversions skip for protocols without a whitelist (dropseq/smartseq) — the upstream filtered dirs don't exist there. |
 | `CELLBENDER_REMOVEBACKGROUND` | `cellbender_removebackground` | cellbender 0.3.2 | Same command `TMPDIR=$WORK cellbender remove-background --cpu-threads <effective_threads> --estimator-multiple-cpu --input <abs> --output <sample>.h5` (no `--cuda`: GPU profile is out of scope). Runs in a fresh private `mktemp -d` scratch so a stale `ckpt.tar.gz` can never be resumed; the full output set is verified and moved to `results/<aligner>/<sample>/cellbender_removebackground/`. Skipped for `cellrangerarc`, exactly like upstream. |
 | `ANNDATA_BARCODES` | `anndata_barcodes` | anndata 0.11.4 / pandas | Same template script (barcode CSV → subset → write), same output name `<sample>_cellbender_filter_matrix.h5ad`. Skipped for `cellrangerarc` with the upstream subworkflow. |
-| `CONCAT_H5AD` | `concat_h5ad_filtered`, `concat_h5ad_cellbender_filter`, `concat_h5ad_raw` | scanpy 1.10.2 | Same template script (`ad.concat(label="sample", merge="unique", index_unique="_")` + samplesheet join on `sample`). Upstream runs one process per input_type; the port has one rule per input_type. Gating mirrors the upstream channels: `filtered` skips for simpleaf (no filtered h5ads), star+dropseq and kallisto+dropseq (no filtered dirs), and smartseq (no whitelist); `raw` runs only when `skip_cellbender=true` or aligner=cellrangerarc (raw superseded by the CellBender-filtered h5ad otherwise). |
+| `CONCAT_H5AD` | `concat_h5ad_filtered`, `concat_h5ad_cellbender_filter`, `concat_h5ad_raw` | scanpy 1.10.2 | Same template script (`ad.concat(label="sample", merge="unique", index_unique="_")` + samplesheet join on `sample`), with deterministic sample-key derivation (`<sample>_[input_type]_matrix.h5ad` → `<sample>`, stripping the input-type suffix), deterministic sorted samplesheet collapse, a fail-closed check that every concatenated sample exists in the samplesheet, and a no-NaN check before writing. Upstream runs one process per input_type; the port has one rule per input_type. Gating mirrors the upstream channels: `filtered` skips for simpleaf (no filtered h5ads), star+dropseq and kallisto+dropseq (no filtered dirs), and smartseq (no whitelist); `raw` runs only when `skip_cellbender=true` or aligner=cellrangerarc (raw superseded by the CellBender-filtered h5ad otherwise). |
 | `ANNDATAR_CONVERT` | `anndatar_convert_{filtered,cellbender_filter,raw}` + `anndatar_convert_combined_{…}` | anndataR 1.0.2, rhdf5 2.54.1, SeuratObject 5.4.0, SingleCellExperiment 1.32.0 (bioconductor r45 / R 4.5.2) | Same R template (read_h5ad → `as_Seurat()`/`as_SingleCellExperiment()` → saveRDS). Six rules: per sample and per combined h5ad, per input_type; type gating mirrors the concat rules and input/output existence is checked. Upstream `dir.create(<sample>)` calls and versions.yml writing dropped (versions recorded in `collect_versions`). SeuratObject resolves to 5.4.0 on conda-forge (5.5.0 is not published there). |
 | `softwareVersionsToYAML` + `collectFile` | `collect_versions` | — | Writes the same file `results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml` consumed by MultiQC. Content is the port's pinned env-spec versions (upstream collates live tool versions from a channel topic, which has no oxo-flow equivalent); the recorded versions match the pinned envs (e.g. python 3.9.5/3.11.18, SeuratObject 5.4.0, qcatch 0.2.12) and `test/check_contract.py` asserts consistency. Only blocks for rules that actually run are emitted: active aligner, build vs prebuilt index gates, `skip_qcatch`, `skip_fastqc`, `skip_multiqc`, optional `gtf_source_fix`, CellBender/ANNDATA_BARCODES gating (including the STAR smartseq/Velocyto skip), `CONCAT_H5AD` whenever any concat rule runs (always except the STAR smartseq/Velocyto skip), and cellranger `count` vs `multi` (`CELLRANGER_MULTI`, conditional `CELLRANGER_MKVDJREF`) plus conditional `CELLRANGER_MKGTF`/`MKREF` (MKGTF emitted for either a transcriptome build or a VDJ-reference build). |
 | `paramsSummaryMultiqc` + methods description | `workflow_summary`, `methods_description` | — | Default-ON rules producing the summary/methods MultiQC YAMLs from the copied-verbatim `assets/methods_description_template.yml` (the `${…}` placeholders are filled at render time; the methods renderer uses `oxo-flow v0.36.1`). They run in the default config; a single-sample default dry-run plan (`oxo-flow dry-run main.oxoflow --samples first:1`, as exercised by test/run.sh) schedules the 17 simpleaf-path rules; two bundled samples schedule both sample instances — documented new default behavior. |
@@ -317,8 +329,9 @@ the helper is covered by each env's helper-bundle hash; `cellranger_count`,
 `multiqc`, `cellrangerarc_count/mkref` and `cellranger_mkvdjref` all use this
 pattern; Cell Ranger / cellranger-arc branches fail fast
 without a licensed binary instead of using a container; STAR `smartseq` and
-`star_feature = "Velocyto"` gate off the h5ad conversion chain, mirroring
-upstream's empty Gene-matrix channels.
+unsupported `star_feature` values gate off the h5ad conversion chain, and
+unsupported `star_feature` values fail closed in `star_align` before STAR runs
+(only `Gene` and `Gene Velocyto` are supported).
 
 ## Cell Ranger multi mode
 
@@ -441,12 +454,21 @@ It performs, in order:
 - `test/check_contract.py` — offline contract checks: 46 rules, default
   `simpleaf`/`10XV2`, conda env map, strict shells, proprietary fail-fast
   guards, metadata/README honesty, 52 kb reference guard, fixture/metadata
-  schema, and `collect_versions`/env pin consistency.
+  schema, `collect_versions`/env pin consistency, and scientific-audit guards
+  (clean concat sample ids, deterministic ordering, separate STARsolo feature
+  tokens, Velocyto path mapping/layers, reference-prep fail-closed checks,
+  safe reference output roots before `rm -rf`, quoting of every
+  config/input/meta path placeholder (generated `{sample}` names remain plain
+  tokens), fastqc/arc effective resources, STAR feature validation and
+  non-empty Velocyto checks, hoisted feature-set lookup, real tests wired into
+  CI).
 - `test/env_audit.py` — every rule maps to an existing `envs/*.yaml`, every
   spec is referenced and exact-pinned (full transitive closure, no wildcards/
-  ranges, no pip subsections), no container directives remain, and every
+  ranges, no pip subsections), no container directives remain, every
   repo-local helper is covered by its env's current `# helper-bundle-sha256`
-  (stale hashes fail).
+  (stale hashes fail), and environment specs that invoke core utilities ship
+  `coreutils`/`findutils` instead of assuming host `realpath`/`mktemp`/
+  `readlink`.
 - `validate`, `lint`, `dry-run` (default, cellranger_multi-enabled, prebuilt
   GEX multi with build_cellranger_index=false + VDJ build, prebuilt-index
   branches) and `debug` (no unexpanded wildcards; cellranger_count debug shows
@@ -467,7 +489,9 @@ It performs, in order:
   mature/nascent/ambiguous; no fabricated cells_x_genes.mtx) + prebuilt + t2c
   overrides + failure/rerun; STAR genomeGenerate/align options, exact RG argv
   tokens without literal quotes, legacy index upgrade, stale-upgraded index
-  precedence, Velocyto gating, quoted `Gene Velocyto`; all eight proprietary
+  precedence, supported `Gene`/`Gene Velocyto` tokens and fail-fast negative
+  tests for `GeneFull`/`SJ`/`GeneFull_*`/standalone `Velocyto`, non-empty
+  Velocyto output files and empty-directory rejection; all eight proprietary
   fail-fast rules without licensed binaries; Cell Ranger count (stubbed, with
   `--chemistry SC3Pv2` argv assertion and per-instance scratch), prebuilt
   transcriptome, Cell Ranger multi full modality matrix + GEX-only + BEAM
@@ -477,22 +501,48 @@ It performs, in order:
   cellranger-arc default and non-default reference (stubbed); missing prebuilt
   indexes; CellBender empty-success/failure injection; FastQC stale-output
   clearing; collect_versions conditional blocks (CONCAT_H5AD, GTF_SOURCE_FIX,
-  prebuilt GEX+VDJ); and a dry-run gating matrix for every skip/prebuilt
-  branch.
-- `test/mutation_test.py` — reintroduces seventeen defects (missing strict
+  prebuilt GEX+VDJ); reference-prep fail-closed cases (corrupt/empty gzip,
+  zero-match GTF, empty filter and `gtf_source_fix` inputs, sorted logging);
+  spaced/apostrophe/metachar path cases across reference prep, simpleaf, STAR,
+  kallisto and concat; malicious reference output paths (`../`, `refs/../`,
+  `refs/keep/../../`, absolute outside; `/` is covered by the real
+  `safe_ref_path.py` unit test rather than a shell test) preserving protected
+  markers at their resolved paths; and a dry-run gating matrix for every
+  skip/prebuilt branch.
+- `test/real_scripts_test.py` — real semantic/numeric tests (CI installs the
+  pinned `test/requirements-real.txt` venv and sets `REAL_H5AD_PYTHON`):
+  combined-h5ad sample ids, samplesheet columns and no-NaN metadata with
+  replicate determinism across `PYTHONHASHSEED`; STAR Velocyto directory
+  mapping, barcode/feature alignment and spliced/unspliced/ambiguous numeric
+  values; a 25,000-feature scale/performance regression check (fails if the
+  O(G^2) feature-set rebuild returns or conversion exceeds 45 s); kallisto
+  lamanno/nac sorted obs names, exact per-barcode lamanno values and layer
+  totals across `PYTHONHASHSEED`; GTF filter matching/sorted logs/fail-closed
+  errors including header-only FASTA; and `safe_ref_path.py` accept/reject
+  matrix.
+- `test/mutation_test.py` — reintroduces thirty-two defects (missing strict
   mode, container directive, wildcard/unpinned dep, stale helper hash,
   default aligner regression, 2 kb genome regression, removed proprietary
   guard, wrong simpleaf chemistry mapping, removed STAR rerun cleanup,
   shared simpleaf scratch, shared qcatch output, shared cellranger multi
   config, static transcriptome input, wrong kb output contract, literal
   quotes in STAR RG args, removed mkgtf VDJ gate, raw cellranger count
-  chemistry) and requires each to be caught.
+  chemistry, plus the audit guards: old concat sample id, unsorted kallisto
+  set, one-token STARsolo features, broken Velocyto path mapping, GTF
+  zero-match fail-open, last-line GTF logging, unsafe `refs` root accepted,
+  mkref ignoring configured path, unquoted gunzip path, missing `gzip -t`,
+  missing `coreutils`, fastqc declared resources, plus the review-round
+  guards: quadratic feature-set rebuild, unsupported STAR feature accepted,
+  and directory-only Velocyto output check) and requires each to be caught
+  against a passing baseline real-script suite.
 
 Executed-with-stub branches are labeled as such: they prove DAG wiring, shell
 logic, option/protocol mapping, fail-closed behavior and rerun semantics, not
 the scientific output of the replaced binaries. The stdlib GTF filter, gawk
-rewrites and methods renderer execute for real. A live run on the bench host
-is still required before any live-verified claim is made for the converted
+rewrites, methods renderer, and the real-script h5ad/GTF/path tests execute
+for real (the h5ad tests read and write actual AnnData objects with numeric
+layer assertions). A fresh live run on the bench host is still required
+before any live-verified claim is made for this revision's converted
 environments.
 
 ## License

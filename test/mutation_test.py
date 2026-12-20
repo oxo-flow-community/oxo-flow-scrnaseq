@@ -19,21 +19,28 @@ failures = []
 
 
 def run_case(name, mutate, test_args, env_extra=None):
+    only = os.environ.get("MUTATION_ONLY", "")
+    if only and name not in [x.strip() for x in only.split(",") if x.strip()]:
+        return
     tmp = Path(tempfile.mkdtemp(prefix="scrnaseq-mut-%s-" % name))
     repo = tmp / "repo"
     try:
         shutil.copytree(
             ROOT, repo,
             ignore=shutil.ignore_patterns(
-                ".git", ".oxo-flow", "results", "logs", "__pycache__", "*.pyc"),
+                ".git", ".oxo-flow", "results", "logs", "__pycache__",
+                ".test-venv", "*.pyc"),
         )
         mutate(repo)
         env = dict(os.environ)
         env["OXO"] = OXO
         if env_extra:
             env.update(env_extra)
+        py = sys.executable
+        if test_args[:1] == ["test/real_scripts_test.py"]:
+            py = os.environ.get("REAL_H5AD_PYTHON", sys.executable)
         p = subprocess.run(
-            [sys.executable] + test_args, cwd=repo, env=env,
+            [py] + test_args, cwd=repo, env=env,
             capture_output=True, text=True, timeout=300)
         if p.returncode == 0:
             failures.append("%s: mutation survived (%s)" % (name, " ".join(test_args)))
@@ -99,8 +106,8 @@ def mut_chemistry(repo):
 
 def mut_rerun_cleanup(repo):
     replace(repo / "main.oxoflow",
-            "rm -rf results/star/{sample}\nmkdir -p results/star/{sample}",
-            "mkdir -p results/star/{sample}")
+            'OUT_DIR="results/star/{sample}"\nrm -rf "$OUT_DIR"\nmkdir -p "$OUT_DIR"',
+            'OUT_DIR="results/star/{sample}"\nmkdir -p "$OUT_DIR"')
 
 
 def mut_simpleaf_shared_scratch(repo):
@@ -160,11 +167,139 @@ def mut_mkgtf_vdj_gate(repo):
 
 def mut_cr_count_chemistry(repo):
     replace(repo / "main.oxoflow",
-            '--chemistry "$CHEM" --create-bam {config.save_align_intermeds}',
-            '--chemistry {config.protocol} --create-bam {config.save_align_intermeds}')
+            '--chemistry "$CHEM" --create-bam "{config.save_align_intermeds}"',
+            '--chemistry {config.protocol} --create-bam "{config.save_align_intermeds}"')
+
+
+
+def mut_concat_old_sample_id(repo):
+    replace(repo / "scripts/concat_h5ad.py",
+            "        stem = stem[: -len(suffix)]\n    else:",
+            "        pass\n    else:")
+
+
+def mut_kallisto_unsorted(repo):
+    replace(repo / "scripts/mtx_to_h5ad_kallisto.py",
+            "all_barcodes = sorted(set(nascent.obs_names) | set(mature.obs_names) "
+            "| set(ambiguous.obs_names))",
+            "all_barcodes = list(set(nascent.obs_names) | set(mature.obs_names) "
+            "| set(ambiguous.obs_names))")
+
+
+def mut_star_solo_single_token(repo):
+    replace(repo / "main.oxoflow",
+            '--soloFeatures "${SOLO_FEATURES[@]}"',
+            '--soloFeatures "{config.star_feature}"')
+
+
+def mut_star_velocyto_path(repo):
+    replace(repo / "scripts/mtx_to_h5ad_star.py",
+            'os.path.join(vel_root, "velocyto_%s" % input_type),',
+            'os.path.join(vel_root, "velocyto_%s_old" % input_type),')
+
+
+def mut_gtf_zero_match_fail_open(repo):
+    replace(repo / "scripts/filter_gtf_for_genes_in_genome.py",
+            "if n_lines_in_genome == 0:",
+            "if False:")
+
+
+def mut_gtf_last_line_log(repo):
+    replace(repo / "scripts/filter_gtf_for_genes_in_genome.py",
+            'logger.info("All sequence IDs from GTF: " + ", ".join(sorted(seq_names_in_gtf)))',
+            'logger.info("All sequence IDs from GTF: " + ", ".join([seq_name_gtf]))')
+
+
+def mut_safe_ref_root_allowed(repo):
+    replace(repo / "scripts/safe_ref_path.py",
+            "    if resolved == root:",
+            "    if False:")
+    replace(repo / "scripts/safe_ref_path.py",
+            "    if not rel.parts:",
+            "    if False:")
+
+
+def mut_mkref_ignores_config_path(repo):
+    replace(repo / "main.oxoflow",
+            'TRANS_DEST=$(python3 "$SAFE_REF_HELPER" --path "{config.transcriptome}" --root refs)',
+            'TRANS_DEST=$(python3 "$SAFE_REF_HELPER" --path "refs/cellranger_reference" --root refs)')
+
+
+def mut_unquoted_gunzip_path(repo):
+    replace(repo / "main.oxoflow",
+            'IN="{config.fasta}"',
+            'IN={config.fasta}')
+
+
+def mut_no_gzip_integrity_test(repo):
+    replace(repo / "main.oxoflow",
+            'gzip -t "$IN" || { echo "ERROR: gzip FASTA input is truncated or corrupt: $IN" >&2; exit 1; }\n',
+            "")
+
+
+def mut_missing_coreutils_env(repo):
+    replace(repo / "envs/simpleaf.yaml",
+            "  - conda-forge::coreutils=9.5=hd590300_0\n",
+            "")
+
+
+def mut_fastqc_declared_resources(repo):
+    replace(repo / "main.oxoflow",
+            "mem_mb=$(( {effective_memory_mb} / {effective_threads} ))",
+            "mem_mb=$(( {memory} / {threads} ))")
+
+def mut_star_quadratic_feature_set(repo):
+    replace(repo / "scripts/mtx_to_h5ad_star.py",
+            "            state_genes = set(adata_state.var_names.astype(str))\n"
+            "            missing_genes = [g for g in gene_ids if g not in state_genes]",
+            "            missing_genes = [g for g in gene_ids if g not in set(adata_state.var_names.astype(str))]")
+
+
+def mut_star_accepts_unsupported_feature(repo):
+    replace(repo / "main.oxoflow",
+            """    "Velocyto")
+        echo "ERROR: unsupported star_feature value 'Velocyto': STARsolo Velocyto requires Gene features; use 'Gene Velocyto'" >&2
+        exit 1
+        ;;
+    *)
+        echo "ERROR: unsupported star_feature value '{config.star_feature}': only 'Gene' and 'Gene Velocyto' are supported" >&2
+        exit 1
+        ;;
+esac""",
+            """    "Velocyto") NEEDS_VELOCYTO=1 ;;
+    *) NEEDS_VELOCYTO=0 ;;
+esac""")
+
+
+def mut_star_velocyto_dir_only_check(repo):
+    replace(repo / "main.oxoflow",
+            """if [ "$NEEDS_VELOCYTO" = "1" ]; then
+    for sub in raw filtered; do
+        [ -d "$SOLO/Velocyto/$sub" ] || { echo "ERROR: STARsolo Velocyto output directory missing: $SOLO/Velocyto/$sub" >&2; exit 1; }
+        for f in barcodes.tsv features.tsv ambiguous.mtx spliced.mtx unspliced.mtx; do
+            [ -s "$SOLO/Velocyto/$sub/$f" ] || { echo "ERROR: STARsolo Velocyto output file missing or empty: $SOLO/Velocyto/$sub/$f" >&2; exit 1; }
+        done
+    done
+fi""",
+            """if [ "$NEEDS_VELOCYTO" = "1" ]; then
+    for sub in raw filtered; do
+        [ -d "$SOLO/Velocyto/$sub" ] || { echo "ERROR: STARsolo Velocyto output directory missing: $SOLO/Velocyto/$sub" >&2; exit 1; }
+    done
+fi""")
 
 
 def main():
+    # A real-script mutation only counts as caught if the unmutated real suite
+    # passes with the chosen interpreter; otherwise imports would fake a catch.
+    real_py = os.environ.get("REAL_H5AD_PYTHON", sys.executable)
+    if os.environ.get("REAL_TESTS_VERIFIED") != "1":
+        pre = subprocess.run(
+            [real_py, "test/real_scripts_test.py"], cwd=ROOT,
+            capture_output=True, text=True, timeout=300)
+        if pre.returncode != 0:
+            print("ERROR: baseline real_scripts_test.py fails with %s:\n%s"
+                  % (real_py, (pre.stdout + pre.stderr)[-2000:]))
+            sys.exit(1)
     # Static / offline mutations.
     run_case("strict-mode-removed", mut_strict, ["test/check_contract.py"])
     run_case("container-directive", mut_container, ["test/env_audit.py"])
@@ -203,6 +338,50 @@ def main():
     run_case("cellranger-count-chemistry", mut_cr_count_chemistry,
              ["test/run_branches.py"],
              {"SCRNASEQ_TEST_ONLY": "test_proprietary_boundary"})
+    # Scientific-audit mutations (round 3).
+    run_case("concat-old-sample-id", mut_concat_old_sample_id,
+             ["test/real_scripts_test.py"],
+             {"SCRNASEQ_REAL_ONLY": "test_concat_metadata"})
+    run_case("kallisto-unsorted-set", mut_kallisto_unsorted,
+             ["test/real_scripts_test.py"],
+             {"SCRNASEQ_REAL_ONLY": "test_kallisto_determinism"})
+    run_case("star-solo-features-single-token", mut_star_solo_single_token,
+             ["test/run_branches.py"],
+             {"SCRNASEQ_TEST_ONLY": "test_star_branches"})
+    run_case("star-velocyto-path-mapping", mut_star_velocyto_path,
+             ["test/real_scripts_test.py"],
+             {"SCRNASEQ_REAL_ONLY": "test_star_velocyto_layers"})
+    run_case("gtf-zero-match-fail-open", mut_gtf_zero_match_fail_open,
+             ["test/real_scripts_test.py"],
+             {"SCRNASEQ_REAL_ONLY": "test_filter_gtf"})
+    run_case("gtf-last-line-logging", mut_gtf_last_line_log,
+             ["test/real_scripts_test.py"],
+             {"SCRNASEQ_REAL_ONLY": "test_filter_gtf"})
+    run_case("safe-ref-root-allowed", mut_safe_ref_root_allowed,
+             ["test/real_scripts_test.py"],
+             {"SCRNASEQ_REAL_ONLY": "test_safe_ref_path"})
+    run_case("mkref-ignores-config-path", mut_mkref_ignores_config_path,
+             ["test/run_branches.py"],
+             {"SCRNASEQ_TEST_ONLY": "test_malicious_reference_paths"})
+    run_case("unquoted-gunzip-path", mut_unquoted_gunzip_path,
+             ["test/run_branches.py"],
+             {"SCRNASEQ_TEST_ONLY": "test_spaced_and_metachar_paths"})
+    run_case("no-gzip-integrity-test", mut_no_gzip_integrity_test,
+             ["test/run_branches.py"],
+             {"SCRNASEQ_TEST_ONLY": "test_reference_prep_fail_closed"})
+    run_case("missing-coreutils-env", mut_missing_coreutils_env,
+             ["test/env_audit.py"])
+    run_case("fastqc-declared-resources", mut_fastqc_declared_resources,
+             ["test/check_contract.py"])
+    run_case("star-quadratic-feature-set", mut_star_quadratic_feature_set,
+             ["test/real_scripts_test.py"],
+             {"SCRNASEQ_REAL_ONLY": "test_star_velocyto_scale"})
+    run_case("star-accepts-unsupported-feature", mut_star_accepts_unsupported_feature,
+             ["test/run_branches.py"],
+             {"SCRNASEQ_TEST_ONLY": "test_star_branches"})
+    run_case("star-velocyto-dir-only-check", mut_star_velocyto_dir_only_check,
+             ["test/run_branches.py"],
+             {"SCRNASEQ_TEST_ONLY": "test_star_branches"})
     if failures:
         print("\n%d MUTATION FAILURE(S):" % len(failures))
         for f in failures:

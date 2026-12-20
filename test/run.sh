@@ -93,6 +93,15 @@ if grep -F -q -- '--chemistry 10XV2' /tmp/oxo-debug-cr-$$.txt; then
 fi
 rm -f /tmp/oxo-debug-cr-$$.txt
 
+echo "==> real script semantic/numeric tests (concat metadata, STAR Velocyto layers, kallisto determinism, GTF filter, safe paths)"
+REAL_PY=${REAL_H5AD_PYTHON:-python3}
+if ! "$REAL_PY" -c 'import anndata, scanpy, pandas, scipy, numpy' >/dev/null 2>&1; then
+    echo "ERROR: real-script test dependencies missing for $REAL_PY; install test/requirements-real.txt and set REAL_H5AD_PYTHON" >&2
+    exit 1
+fi
+"$REAL_PY" test/real_scripts_test.py
+export REAL_TESTS_VERIFIED=1
+
 echo "==> executed branch tests (all feasible aligners, multiome stubs, QC, failure/rerun)"
 OXO="$OXO" "$PYTHON" test/run_branches.py
 

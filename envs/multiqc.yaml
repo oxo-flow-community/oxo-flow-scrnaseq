@@ -19,6 +19,7 @@ dependencies:
   - conda-forge::click=8.5.1=pyh5ded981_0
   - conda-forge::coloredlogs=15.0.1=pyhd8ed1ab_4
   - conda-forge::colormath=3.0.0=pyhd8ed1ab_4
+  - conda-forge::coreutils=9.5=hd590300_0
   - conda-forge::cpython=3.15.3=py315hd8ed1ab_100
   - conda-forge::expat=2.11.0=hd2095e1_0
   - conda-forge::font-ttf-dejavu-sans-mono=2.37=hc364b38_1

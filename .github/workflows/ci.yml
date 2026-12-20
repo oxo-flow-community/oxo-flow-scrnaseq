@@ -7,7 +7,7 @@ on:
 jobs:
   test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
 
@@ -20,5 +20,16 @@ jobs:
           sudo mv oxo-flow /usr/local/bin/
           oxo-flow --version
 
+      - name: Set up real-script test Python (pinned scientific stack)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned real-script test dependencies
+        run: |
+          python3 -m venv "$RUNNER_TEMP/test-venv"
+          "$RUNNER_TEMP/test-venv/bin/pip" install --quiet --disable-pip-version-check -r test/requirements-real.txt
+
       - name: Validate, lint, dry-run and executed branch tests
+        env:
+          REAL_H5AD_PYTHON: ${{ runner.temp }}/test-venv/bin/python
         run: ./test/run.sh
