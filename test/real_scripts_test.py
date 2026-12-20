@@ -5,13 +5,15 @@ Requires anndata/scanpy/pandas/scipy/numpy (the CI test job installs the pinned
 versions into a venv and sets REAL_H5AD_PYTHON). Exercises concat_h5ad.py,
 mtx_to_h5ad_star.py (Velocyto layers), mtx_to_h5ad_kallisto.py (deterministic
 barcode ordering), filter_gtf_for_genes_in_genome.py (fail-closed reference
-prep) and safe_ref_path.py (destructive-path guard) on minimal fixtures.
+prep) and safe_ref_path.py (destructive-path guard) on minimal fixtures plus
+a 25k-feature STAR Velocyto scale/performance fixture.
 """
 import gzip
 import os
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import anndata as ad
@@ -29,12 +31,12 @@ def check(cond, msg):
         print("FAIL: %s" % msg)
 
 
-def run(cmd, cwd=None, env_extra=None, expect=0):
+def run(cmd, cwd=None, env_extra=None, expect=0, timeout=180):
     env = dict(os.environ)
     if env_extra:
         env.update(env_extra)
     p = subprocess.run([str(x) for x in cmd], cwd=cwd, env=env,
-                       capture_output=True, text=True, timeout=180)
+                       capture_output=True, text=True, timeout=timeout)
     if expect is not None and p.returncode != expect:
         errors.append("command %r exited %d (expected %d): %s" %
                       ([str(x) for x in cmd], p.returncode, expect,
@@ -241,9 +243,10 @@ def test_star_velocyto_layers():
             "unspliced": [[130], [140]],
             "ambiguous": [[150], [160]],
         })
-        for itype, exp_spl, exp_uns in (
-            ("raw", {"c1": [10, 20], "c2": [0, 0]}, {"c1": [100, 200], "c2": [0, 0]}),
-            ("filtered", {"c1": [110, 120]}, {"c1": [130, 140]}),
+        for itype, exp_spl, exp_uns, exp_amb in (
+            ("raw", {"c1": [10, 20], "c2": [0, 0]}, {"c1": [100, 200], "c2": [0, 0]},
+             {"c1": [1, 2], "c2": [0, 0]}),
+            ("filtered", {"c1": [110, 120]}, {"c1": [130, 140]}, {"c1": [150, 160]}),
         ):
             out = td / ("star_%s.h5ad" % itype)
             p = run([PY, ROOT / "scripts/mtx_to_h5ad_star.py",
@@ -273,6 +276,13 @@ def test_star_velocyto_layers():
                     check(got == expected,
                           "star %s: unspliced layer for %s = %r expected %r" %
                           (itype, obs, got, expected))
+            for barcode, expected in exp_amb.items():
+                obs = "%s-1" % barcode
+                if obs in a.obs_names:
+                    got = dense_matrix(a[obs], "ambiguous").ravel().tolist()
+                    check(got == expected,
+                          "star %s: ambiguous layer for %s = %r expected %r" %
+                          (itype, obs, got, expected))
             # count layer numeric values
             if itype == "raw":
                 got_count = dense_matrix(a["c1-1"], "count").ravel().tolist()
@@ -290,6 +300,62 @@ def test_star_velocyto_layers():
             a = ad.read_h5ad(out_only)
             check("spliced" not in a.layers,
                   "star gene-only: unexpected Velocyto layer present")
+
+
+def test_star_velocyto_scale():
+    """20k+ feature reference: regression guard for the O(G^2) feature-set bug.
+
+    The old ``g not in set(adata_state.var_names)`` comprehension rebuilt the
+    feature set for every gene (tens of seconds per matrix at 20k-30k features);
+    the hoisted set makes this fixture complete in a few seconds.  A timeout or
+    >45 s elapsed is a failure, not merely a slow test.
+    """
+    with tempfile.TemporaryDirectory(prefix="real-star-scale-") as td:
+        td = Path(td)
+        n_features = 25000
+        solo = td / "Solo.out"
+        gdir = solo / "Gene" / "raw"
+        features = "".join("gene%05d.1\tgene%05d\tGene Expression\n" % (i, i)
+                           for i in range(1, n_features + 1))
+        write_gz(gdir / "features.tsv.gz", features)
+        write_gz(gdir / "barcodes.tsv.gz", "c1-1\n")
+        write_mtx(gdir / "matrix.mtx.gz", n_features, 1, [(1, 1, 5), (n_features, 1, 7)])
+        vdir = solo / "Velocyto" / "velocyto_raw"
+        write_gz(vdir / "features.tsv.gz",
+                 "".join("gene%05d.1\tgene%05d\n" % (i, i)
+                         for i in range(1, n_features + 1)))
+        write_gz(vdir / "barcodes.tsv.gz", "c1-1\n")
+        write_mtx(vdir / "spliced.mtx", n_features, 1, [(n_features, 1, 11)])
+        write_mtx(vdir / "unspliced.mtx", n_features, 1, [(1, 1, 13)])
+        write_mtx(vdir / "ambiguous.mtx", n_features, 1, [(n_features, 1, 17)])
+        out = td / "scale.h5ad"
+        t0 = time.monotonic()
+        try:
+            p = run([PY, ROOT / "scripts/mtx_to_h5ad_star.py",
+                     "--input", gdir, "--output", out, "--sample", "S1"],
+                    cwd=td, timeout=60)
+        except subprocess.TimeoutExpired:
+            check(False, "STAR Velocyto conversion of %d features exceeded 60s "
+                         "(quadratic feature-set regression?)" % n_features)
+            return
+        elapsed = time.monotonic() - t0
+        if p.returncode == 0:
+            check(elapsed < 45.0,
+                  "STAR Velocyto conversion of %d features took %.1fs (>=45s; "
+                  "quadratic feature-set regression?)" % (n_features, elapsed))
+            a = ad.read_h5ad(out)
+            check(a.shape == (1, n_features),
+                  "STAR scale: output shape %r != (1, %d)" % (a.shape, n_features))
+            if "c1-1" in a.obs_names:
+                spl = dense_matrix(a["c1-1"], "spliced").ravel()
+                uns = dense_matrix(a["c1-1"], "unspliced").ravel()
+                amb = dense_matrix(a["c1-1"], "ambiguous").ravel()
+                check(len(spl) == n_features and spl[-1] == 11,
+                      "STAR scale: spliced edge value wrong: %r" % spl[-3:].tolist())
+                check(len(uns) == n_features and uns[0] == 13,
+                      "STAR scale: unspliced edge value wrong: %r" % uns[:3].tolist())
+                check(len(amb) == n_features and amb[-1] == 17,
+                      "STAR scale: ambiguous edge value wrong: %r" % amb[-3:].tolist())
 
 
 def test_kallisto_determinism():
@@ -324,6 +390,14 @@ def test_kallisto_determinism():
                   "kallisto lamanno output depends on PYTHONHASHSEED")
             check(outs[0][0] == ["b1", "b2", "b3"],
                   "kallisto lamanno obs_names not sorted: %r" % outs[0][0])
+            # exact per-barcode alignment: spliced b2->gene1=1, b1->gene2=2;
+            # unspliced b3->gene1=3, b2->gene2=4; missing cells are zero rows.
+            exp_spliced = [[0.0, 2.0], [1.0, 0.0], [0.0, 0.0]]
+            exp_unspliced = [[0.0, 0.0], [0.0, 4.0], [3.0, 0.0]]
+            check(outs[0][1] == exp_spliced,
+                  "kallisto lamanno spliced per-barcode values wrong: %r" % outs[0][1])
+            check(outs[0][2] == exp_unspliced,
+                  "kallisto lamanno unspliced per-barcode values wrong: %r" % outs[0][2])
 
         # nac: same shared barcodes but unsorted; deterministic obs + layers
         nac = td / "nac"
@@ -408,6 +482,14 @@ def test_filter_gtf():
         check("empty" in (p.stdout + p.stderr).lower(),
               "filter_gtf empty FASTA: expected empty-input diagnostic")
 
+        header_only = td / "header_only.fa"
+        header_only.write_text(">chr1 description\n")
+        p = run([PY, ROOT / "scripts/filter_gtf_for_genes_in_genome.py",
+                 "--gtf", good_gtf, "--fasta", header_only, "-o", td / "o_header.gtf"],
+                cwd=td, expect=1)
+        check("no sequence data" in (p.stdout + p.stderr),
+              "filter_gtf header-only FASTA: expected no-sequence-data diagnostic")
+
         empty_gtf = td / "empty.gtf"
         empty_gtf.write_text("")
         p = run([PY, ROOT / "scripts/filter_gtf_for_genes_in_genome.py",
@@ -444,7 +526,8 @@ def test_safe_ref_path():
 def main():
     only = {x.strip() for x in os.environ.get("SCRNASEQ_REAL_ONLY", "").split(",") if x.strip()}
     for fn in (test_concat_metadata, test_star_velocyto_layers,
-               test_kallisto_determinism, test_filter_gtf, test_safe_ref_path):
+               test_star_velocyto_scale, test_kallisto_determinism,
+               test_filter_gtf, test_safe_ref_path):
         if only and fn.__name__ not in only:
             continue
         print("==> %s" % fn.__name__)

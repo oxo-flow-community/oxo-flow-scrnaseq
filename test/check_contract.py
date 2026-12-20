@@ -332,6 +332,10 @@ star_script = read("scripts/mtx_to_h5ad_star.py")
 check('f"velocyto_{input}"' not in star_script and "Velocyto" in star_script
       and "velocyto_%s" in star_script and 'layers[matrix]' in star_script,
       "mtx_to_h5ad_star Velocyto path mapping/layer attachment missing")
+check("state_genes = set(adata_state.var_names.astype(str))" in star_script
+      and "missing_genes = [g for g in gene_ids if g not in state_genes]" in star_script
+      and "if g not in set(adata_state.var_names" not in star_script,
+      "mtx_to_h5ad_star rebuilds the feature set per gene (O(G^2) regression)")
 filter_src = read("scripts/filter_gtf_for_genes_in_genome.py")
 check('"All sequence IDs from GTF: " + ", ".join(sorted(seq_names_in_gtf))' in filter_src
       and 'sorted(seq_names_in_gtf)' in filter_src,
@@ -343,8 +347,22 @@ check('--soloFeatures "{config.star_feature}"' not in star_shell
       and 'read -r -a SOLO_FEATURES <<< "{config.star_feature}"' in star_shell
       and '--soloFeatures "${SOLO_FEATURES[@]}"' in star_shell,
       "star_align does not pass --soloFeatures as separate argv tokens")
-check("Solo.out/Velocyto" not in star_shell or "NEEDS_VELOCYTO" in star_shell,
-      "star_align does not validate Velocyto output when requested")
+check('case "{config.star_feature}" in' in star_shell
+      and '"Gene") NEEDS_VELOCYTO=0' in star_shell
+      and '"Gene Velocyto") NEEDS_VELOCYTO=1' in star_shell
+      and '"Velocyto")' in star_shell
+      and "unsupported star_feature value" in star_shell
+      and "Gene|GeneFull|Velocyto" not in star_shell,
+      "star_align does not restrict star_feature to Gene/Gene Velocyto with fail-closed errors")
+check("for f in barcodes.tsv features.tsv ambiguous.mtx spliced.mtx unspliced.mtx" in star_shell
+      and '[ -s "$SOLO/Velocyto/$sub/$f" ]' in star_shell
+      and "Velocyto output file missing or empty" in star_shell,
+      "star_align Velocyto check does not require non-empty output files")
+check('"--soloFeatures was split"' not in read("test/run_branches.py")
+      and '"GeneFull"' in read("test/run_branches.py")
+      and '"Velocyto", "GeneFull", "SJ"' in read("test/run_branches.py")
+      and "empty-velocyto" in read("test/stub_tools.py"),
+      "STAR unsupported-feature / empty-Velocyto branch tests missing")
 check('"--soloFeatures was split"' not in read("test/run_branches.py"),
       "run_branches still asserts the wrong one-token --soloFeatures form")
 for g in ("gunzip_fasta", "gunzip_gtf"):
@@ -372,6 +390,9 @@ check("--nthreads {threads}" not in arc_mkref
 check("real_scripts_test.py" in read("test/run.sh")
       and "requirements-real.txt" in read(".github/workflows/ci.yml"),
       "real h5ad semantic tests are not wired into run.sh/CI")
+check("test_star_velocyto_scale" in read("test/real_scripts_test.py")
+      and "n_features = 25000" in read("test/real_scripts_test.py"),
+      "25k-feature STAR Velocyto performance regression test missing")
 # No bare unquoted placeholder in shell code (workflow_summary is an HTML heredoc).
 for name, rule in by_name.items():
     if name == "workflow_summary":

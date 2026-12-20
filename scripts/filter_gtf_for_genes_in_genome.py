@@ -21,23 +21,38 @@ def extract_fasta_seq_names(fasta_name):
     if os.path.getsize(fasta_name) == 0:
         raise ValueError("FASTA file is empty: %s" % fasta_name)
     names = []
+    current_name = None
+    current_has_seq = False
     with open(fasta_name, encoding="utf-8") as fh:
         for line_no, raw in enumerate(fh, 1):
             line = raw.strip()
             if not line:
                 continue
             if line.startswith(">"):
+                if current_name is not None and not current_has_seq:
+                    raise ValueError(
+                        "FASTA sequence %r has no sequence data before line %d in %s"
+                        % (current_name, line_no, fasta_name)
+                    )
                 fields = line[1:].strip().split()
                 if not fields:
                     raise ValueError("empty FASTA header at line %d in %s" % (line_no, fasta_name))
-                names.append(fields[0])
-            elif not names:
-                raise ValueError(
-                    "FASTA sequence data appears before the first '>' header at line %d in %s"
-                    % (line_no, fasta_name)
-                )
+                current_name = fields[0]
+                current_has_seq = False
+                names.append(current_name)
+            else:
+                if current_name is None:
+                    raise ValueError(
+                        "FASTA sequence data appears before the first '>' header at line %d in %s"
+                        % (line_no, fasta_name)
+                    )
+                current_has_seq = True
     if not names:
         raise ValueError("FASTA file contains no sequences: %s" % fasta_name)
+    if not current_has_seq:
+        raise ValueError(
+            "FASTA sequence %r has no sequence data in %s" % (current_name, fasta_name)
+        )
     return names
 
 

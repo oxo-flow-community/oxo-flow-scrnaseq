@@ -169,9 +169,9 @@ oxo-flow run main.oxoflow -t multiqc --samples first:2
   `simpleaf_index` (pre-built simpleaf index dir), `kallisto_index` (pre-built
   `kb_ref_out.idx`; prebuilt mode requires `txp2gene`, mirroring upstream's
   assert), `star_index` (pre-built STAR index dir), `cellrangerarc_reference`
-  (pre-built cellranger-arc reference, under `refs/`). The corresponding build
-  rule is skipped and the run rules fail fast with a clear message if the path
-  is absent.
+  (pre-built cellranger-arc reference; when the build rule runs, its output
+  path must be a child of `refs/`). The corresponding build rule is skipped
+  and the run rules fail fast with a clear message if the path is absent.
 - **Reference chain** (defaults shown): `fasta=refs/refdata.fa.gz` →
   `fasta_prepared=refs/refdata.fa` → `gtf_filtered=refs/refdata_genes.gtf` →
   `gtf_mkgtf=refs/refdata_genes.filtered.gtf` → `transcriptome=refs/cellranger_reference`.
@@ -180,7 +180,7 @@ oxo-flow run main.oxoflow -t multiqc --samples first:2
   `simpleaf` (index from `fasta`+`gtf`, or from `transcript_fasta` which
   requires `txp2gene`; `skip_qcatch`, `simpleaf_umi_resolution`, `remove_doublets`,
   `qcatch_n_partitions`); `kallisto` (`kb_workflow` = standard/lamanno/nac,
-  `kb_t1c`/`kb_t2c` overrides); `star` (`star_feature` → `--soloFeatures` tokens, e.g. `"Gene Velocyto"` → two argv tokens,
+  `kb_t1c`/`kb_t2c` overrides); `star` (`star_feature` supports exactly `Gene` or `Gene Velocyto` → separate `--soloFeatures` argv tokens; other STARsolo features and standalone `Velocyto` fail fast before STAR runs,
   `star_index_legacy` = upgrade a legacy iGenomes 2.6.x index,
   `star_ignore_sjdbgtf`, `seq_center` → `--outSAMattrRGline CN`);
   `cellrangerarc` (`cellrangerarc_config` = optional mkref config json,
@@ -263,10 +263,12 @@ the h5ad/GTF/path helper scripts (see [Test](#test)). The pre-audit merged
 head passed a 24/24-job live run on the bench host; the scientific-audit fixes
 in this revision are verified by the offline executed suite and still require
 a fresh live run before being claimed live-verified. The proprietary Cell
-Ranger branches remain unverified on a conda-only host, and
-`star_feature = "Velocyto"`/STAR `smartseq` branches gate off h5ad conversion
-exactly where upstream emits no Gene matrices (Velocyto layers are attached
-when STAR does emit Velocyto matrices).
+Ranger branches remain unverified on a conda-only host. STAR `star_feature`
+supports `Gene` and `Gene Velocyto`; unsupported combinations (`GeneFull`,
+`SJ`, `GeneFull_*`, standalone `Velocyto`) fail closed before STAR runs, and
+STAR `smartseq`/unsupported-feature gates skip the Gene-matrix conversion
+chain. Velocyto layers are attached when `Gene Velocyto` is requested and the
+non-empty `Solo.out/Velocyto/{raw,filtered}` files are present.
 
 | Upstream process/rule | oxo-flow rule | Tool (version) | Notes |
 |---|---|---|---|
@@ -288,7 +290,7 @@ when STAR does emit Velocyto matrices).
 | `KALLISTOBUSTOOLS_COUNT` | `kallistobustools_count` | kb-python 0.28.2 | Same command (`kb count -t … -i … -g … [-c1 …] [-c2 …] -x <technology> --workflow <kb_workflow> --filter -o <sample>.count -m <max(1, memory.toGiga()-1)>G reads`); technology mapping for 10XV1-4/DROPSEQ/SMARTSEQ mirrors upstream, memory clamped to >= 1G. Declares the whole `results/kallisto/<sample>.count/` directory as the producer contract; the shell validates the exact real kb-python 0.28.2 filenames per `--workflow` in `counts_unfiltered` and (for barcoded protocols) `counts_filtered`: standard `cells_x_genes.{mtx,barcodes.txt,genes.txt}`; lamanno `spliced.{mtx,barcodes.txt,genes.txt}` + `unspliced.{mtx,barcodes.txt,genes.txt}`; nac `cells_x_genes.{mature,nascent,ambiguous}.mtx` + `cells_x_genes.{barcodes.txt,genes.txt}` (no fabricated `cells_x_genes.mtx` for lamanno/nac); stale count dirs are cleared before rerun. |
 | `STAR_GENOMEGENERATE` | `star_genomegenerate` | star 2.7.11b, samtools 1.21, gawk 5.1.0 | Same command: `samtools faidx` + gawk SAindexNbases heuristic from the `.fai` (14 cap), `--runMode genomeGenerate --genomeDir … --genomeFastaFiles … --sjdbGTFfile … --runThreadN … --genomeSAindexNbases … --limitGenomeGenerateRAM <memory-100000000>`. Output under `refs/star_index/`; a fresh build also removes any stale `refs/star_index_upgraded/` so it cannot shadow the new index. |
 | `STAR_GENOMEPARAMS_UPGRADE` | `star_genomeparams_upgrade` | coreutils 9.5, gawk 5.3.1 | Same script: symlink the legacy index files, awk-rewrite `genomeParameters.txt` (versionGenome 20201 → 2.7.4a, append genomeType/Full + genomeTransformType/None + genomeTransformVCF/-), move to `refs/star_index_upgraded/`. Fires only when `star_index` is set and `star_index_legacy=true` (upstream `isStarIndexLegacy`). |
-| `STAR_ALIGN` | `star_align` | star 2.7.10b | Same command: reads passed REVERSE first, `--readFilesCommand zcat --runDirPerm All_RWX --outWigType bedGraph --twopassMode Basic --outSAMtype BAM SortedByCoordinate --limitBAMsortRAM <memory bytes>`, `--soloCBwhitelist` with `.gz`→uncompress staged in a private `mktemp -d` scratch as `whitelist_<protocol>.txt` (dropseq/smartseq get `--soloCBwhitelist None`), `--soloType`/`--soloUMIlen` per protocol (10XV1/2→10, 10XV3/4→12, dropseq/smartseq→none), `--soloCellFilter CellRanger2.2 <expected_cells> 0.99 10` when set, `--soloFeatures` passed as separate argv tokens (`Gene Velocyto` → two tokens; STAR 2.7 rejects one combined token), plus Velocyto output publish rename (`raw`/`filtered` → `velocyto_raw`/`velocyto_filtered`) with presence checks when Velocyto was requested. STAR runs in the private scratch (files moved into a freshly cleared `results/star/<sample>/`), Solo.out tsv/mtx are gzipped, BAM kept only when `save_align_intermeds=true`. Index selection: explicit `star_index` (using the upgraded `refs/star_index_upgraded/star` only when `star_index_legacy=true`) > built `refs/star_index/star`; a stale upgraded directory never shadows an explicit or built index. `--outSAMattrRGline` tags are passed as separate argv tokens (`ID:<sample>`, optional `CN:<seq_center>`, `SM:<sample>`) with no literal quotes. The per-instance scratch is removed by an EXIT trap on success and failure. |
+| `STAR_ALIGN` | `star_align` | star 2.7.10b | Same command: reads passed REVERSE first, `--readFilesCommand zcat --runDirPerm All_RWX --outWigType bedGraph --twopassMode Basic --outSAMtype BAM SortedByCoordinate --limitBAMsortRAM <memory bytes>`, `--soloCBwhitelist` with `.gz`→uncompress staged in a private `mktemp -d` scratch as `whitelist_<protocol>.txt` (dropseq/smartseq get `--soloCBwhitelist None`), `--soloType`/`--soloUMIlen` per protocol (10XV1/2→10, 10XV3/4→12, dropseq/smartseq→none), `--soloCellFilter CellRanger2.2 <expected_cells> 0.99 10` when set, `--soloFeatures` passed as separate argv tokens (`Gene Velocyto` → two tokens; STAR 2.7 rejects one combined token), with `star_feature` validated to exactly `Gene` or `Gene Velocyto` before STAR runs (unsupported `GeneFull`/`SJ`/`GeneFull_*` and standalone `Velocyto` fail fast with explicit diagnostics), plus Velocyto output publish rename (`raw`/`filtered` → `velocyto_raw`/`velocyto_filtered`) and non-empty file checks (`barcodes.tsv`, `features.tsv`, `ambiguous.mtx`, `spliced.mtx`, `unspliced.mtx`) when Velocyto was requested. STAR runs in the private scratch (files moved into a freshly cleared `results/star/<sample>/`), Solo.out tsv/mtx are gzipped, BAM kept only when `save_align_intermeds=true`. Index selection: explicit `star_index` (using the upgraded `refs/star_index_upgraded/star` only when `star_index_legacy=true`) > built `refs/star_index/star`; a stale upgraded directory never shadows an explicit or built index. `--outSAMattrRGline` tags are passed as separate argv tokens (`ID:<sample>`, optional `CN:<seq_center>`, `SM:<sample>`) with no literal quotes. The per-instance scratch is removed by an EXIT trap on success and failure. |
 | `CELLRANGERARC_MKGTF` | `cellrangerarc_mkgtf` | cellranger-arc 2.0.2 (proprietary) | Same command as upstream (`cellranger-arc mkgtf` with the three biotype filters). Runs only when `build_cellranger_index=true`; fails fast without the licensed binary. |
 | `CELLRANGERARC_MKREF` | `cellrangerarc_mkref` | cellranger-arc 2.0.2 (proprietary) | Same flow: per-instance `mktemp -d` scratch (EXIT trap cleanup) and an auto-generated mkref config json whose `genome` is the PLAIN basename of `cellrangerarc_reference` (no slash), honoring a non-default reference path — e.g. default `refs/cellrangerarc_reference` → `genome: ["cellrangerarc_reference"]`; absolute `input_fasta`/`input_gtf` paths. `cellrangerarc_reference` is validated by `scripts/safe_ref_path.py` as a dedicated child of `refs/` before any `rm -rf`; a user `cellrangerarc_config` is copied as config (its genome name must match the reference basename); then `cellranger-arc mkref --config="$WORK/config" --nthreads <effective_threads>`, the built genome folder is moved to the declared reference path, and `reference.json` is verified after publish. `cellrangerarc_reference` can point at an existing reference to skip building. Fails fast without the licensed binary. |
 | `CELLRANGERARC_COUNT` | `cellrangerarc_count` | cellranger-arc 2.0.2 (proprietary) | Same flow with private per-sample `mktemp -d` scratch: fastqs staged under `$WORK/fastqs/`, 2-row `lib.csv` (Gene Expression / Chromatin Accessibility), `cellranger-arc count --id=<sample> --libraries=… --reference=<abs> --localcores … --localmem … [--expect-cells]`, outputs verified then relocated to `results/<aligner>/count/<sample>/outs/`. Fails fast without the licensed binary. Deviation: the upstream samplesheet's `sample_type`/`fastq_barcode` columns are replaced by a fixed file-naming contract. |
@@ -327,8 +329,9 @@ the helper is covered by each env's helper-bundle hash; `cellranger_count`,
 `multiqc`, `cellrangerarc_count/mkref` and `cellranger_mkvdjref` all use this
 pattern; Cell Ranger / cellranger-arc branches fail fast
 without a licensed binary instead of using a container; STAR `smartseq` and
-`star_feature = "Velocyto"` gate off the h5ad conversion chain, mirroring
-upstream's empty Gene-matrix channels.
+unsupported `star_feature` values gate off the h5ad conversion chain, and
+unsupported `star_feature` values fail closed in `star_align` before STAR runs
+(only `Gene` and `Gene Velocyto` are supported).
 
 ## Cell Ranger multi mode
 
@@ -454,8 +457,11 @@ It performs, in order:
   schema, `collect_versions`/env pin consistency, and scientific-audit guards
   (clean concat sample ids, deterministic ordering, separate STARsolo feature
   tokens, Velocyto path mapping/layers, reference-prep fail-closed checks,
-  safe reference output roots before `rm -rf`, quoting of every shell
-  placeholder, fastqc/arc effective resources, real tests wired into CI).
+  safe reference output roots before `rm -rf`, quoting of every
+  config/input/meta path placeholder (generated `{sample}` names remain plain
+  tokens), fastqc/arc effective resources, STAR feature validation and
+  non-empty Velocyto checks, hoisted feature-set lookup, real tests wired into
+  CI).
 - `test/env_audit.py` — every rule maps to an existing `envs/*.yaml`, every
   spec is referenced and exact-pinned (full transitive closure, no wildcards/
   ranges, no pip subsections), no container directives remain, every
@@ -483,8 +489,9 @@ It performs, in order:
   mature/nascent/ambiguous; no fabricated cells_x_genes.mtx) + prebuilt + t2c
   overrides + failure/rerun; STAR genomeGenerate/align options, exact RG argv
   tokens without literal quotes, legacy index upgrade, stale-upgraded index
-  precedence, Velocyto gating, separate `--soloFeatures` tokens for
-  `Gene Velocyto`; all eight proprietary
+  precedence, supported `Gene`/`Gene Velocyto` tokens and fail-fast negative
+  tests for `GeneFull`/`SJ`/`GeneFull_*`/standalone `Velocyto`, non-empty
+  Velocyto output files and empty-directory rejection; all eight proprietary
   fail-fast rules without licensed binaries; Cell Ranger count (stubbed, with
   `--chemistry SC3Pv2` argv assertion and per-instance scratch), prebuilt
   transcriptome, Cell Ranger multi full modality matrix + GEX-only + BEAM
@@ -495,20 +502,25 @@ It performs, in order:
   indexes; CellBender empty-success/failure injection; FastQC stale-output
   clearing; collect_versions conditional blocks (CONCAT_H5AD, GTF_SOURCE_FIX,
   prebuilt GEX+VDJ); reference-prep fail-closed cases (corrupt/empty gzip,
-  zero-match GTF, empty inputs, sorted logging); spaced/apostrophe/metachar
-  path cases across reference prep, simpleaf, STAR, kallisto and concat;
-  malicious reference output paths (`/`, `../`, `refs/../`, absolute outside)
-  preserving protected markers; and a dry-run gating matrix for every
+  zero-match GTF, empty filter and `gtf_source_fix` inputs, sorted logging);
+  spaced/apostrophe/metachar path cases across reference prep, simpleaf, STAR,
+  kallisto and concat; malicious reference output paths (`../`, `refs/../`,
+  `refs/keep/../../`, absolute outside; `/` is covered by the real
+  `safe_ref_path.py` unit test rather than a shell test) preserving protected
+  markers at their resolved paths; and a dry-run gating matrix for every
   skip/prebuilt branch.
 - `test/real_scripts_test.py` — real semantic/numeric tests (CI installs the
   pinned `test/requirements-real.txt` venv and sets `REAL_H5AD_PYTHON`):
   combined-h5ad sample ids, samplesheet columns and no-NaN metadata with
   replicate determinism across `PYTHONHASHSEED`; STAR Velocyto directory
-  mapping, barcode/feature alignment and spliced/unspliced/ambiguous values;
-  kallisto lamanno/nac sorted obs names and exact layer totals across
-  `PYTHONHASHSEED`; GTF filter matching/sorted logs/fail-closed errors; and
-  `safe_ref_path.py` accept/reject matrix.
-- `test/mutation_test.py` — reintroduces twenty-nine defects (missing strict
+  mapping, barcode/feature alignment and spliced/unspliced/ambiguous numeric
+  values; a 25,000-feature scale/performance regression check (fails if the
+  O(G^2) feature-set rebuild returns or conversion exceeds 45 s); kallisto
+  lamanno/nac sorted obs names, exact per-barcode lamanno values and layer
+  totals across `PYTHONHASHSEED`; GTF filter matching/sorted logs/fail-closed
+  errors including header-only FASTA; and `safe_ref_path.py` accept/reject
+  matrix.
+- `test/mutation_test.py` — reintroduces thirty-two defects (missing strict
   mode, container directive, wildcard/unpinned dep, stale helper hash,
   default aligner regression, 2 kb genome regression, removed proprietary
   guard, wrong simpleaf chemistry mapping, removed STAR rerun cleanup,
@@ -519,8 +531,10 @@ It performs, in order:
   set, one-token STARsolo features, broken Velocyto path mapping, GTF
   zero-match fail-open, last-line GTF logging, unsafe `refs` root accepted,
   mkref ignoring configured path, unquoted gunzip path, missing `gzip -t`,
-  missing `coreutils`, and fastqc declared resources) and requires each to
-  be caught against a passing baseline real-script suite.
+  missing `coreutils`, fastqc declared resources, plus the review-round
+  guards: quadratic feature-set rebuild, unsupported STAR feature accepted,
+  and directory-only Velocyto output check) and requires each to be caught
+  against a passing baseline real-script suite.
 
 Executed-with-stub branches are labeled as such: they prove DAG wiring, shell
 logic, option/protocol mapping, fail-closed behavior and rerun semantics, not

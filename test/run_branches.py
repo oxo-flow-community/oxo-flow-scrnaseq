@@ -939,6 +939,8 @@ def test_star_branches():
               "star align: whitelist unexpectedly None for 10XV2")
         check(sb.out("star", "S1", "S1.Solo.out", "Gene", "raw", "matrix.mtx.gz").is_file(),
               "star: Solo.out Gene/raw matrix not gzipped/published")
+        check(not sb.out("star", "S1", "S1.Solo.out", "Velocyto").exists(),
+              "star default: stub fabricated a Velocyto directory")
         check(sb.out("star", "S1", "S1.Solo.out", "Gene", "raw", "barcodes.tsv.gz").is_file(),
               "star: Solo.out barcodes not gzipped")
         check(sb.out("star", "S1", "S1.Log.final.out").is_file(), "star: Log.final.out missing")
@@ -1086,24 +1088,34 @@ def test_star_branches():
     finally:
         sb.cleanup()
 
-    # Velocyto-only feature: conversions are gated off, workflow still completes
-    sb = Sandbox("star-velocyto")
-    try:
-        p = sb.run(*common, "--arg", "protocol=10XV2", "--arg", "star_feature=Velocyto")
-        if p.returncode != 0:
-            return
-        alv = [c for c in sb.calls("STAR") if "sub=align" in c["extra"]]
-        check(len(alv) == 1 and flag_tokens(alv[0]["args"], "--soloFeatures") == ["Velocyto"],
-              "star Velocyto: expected single --soloFeatures Velocyto token: %r" %
-              [flag_tokens(c["args"], "--soloFeatures") for c in alv])
-        check(sb.out("star", "S1", "S1.Solo.out", "Velocyto", "velocyto_raw").is_dir(),
-              "star Velocyto: Velocyto/raw was not renamed to velocyto_raw")
-        check(not sb.out("star", "mtx_conversions").exists(),
-              "star Velocyto: h5ad conversion should be gated off")
-        check(len(sb.calls("cellbender")) == 0, "star Velocyto: cellbender should be gated off")
-        check(len(sb.calls("Rscript")) == 0, "star Velocyto: anndatar should be gated off")
-    finally:
-        sb.cleanup()
+    # Unsupported STARsolo feature values are rejected before STAR runs. This
+    # includes standalone Velocyto (STAR 2.7 requires Gene for cell filtering)
+    # and features whose Solo.out/<Feature> dirs the port does not convert.
+    for feat in ("Velocyto", "GeneFull", "SJ", "GeneFull_ExonOverIntron", "GeneFull_Ex50pAS"):
+        sb = Sandbox("star-unsupported-%s" % feat.replace("_", "-"))
+        try:
+            idx = sb.repo / "refs" / "pre_idx"
+            idx.mkdir(parents=True)
+            (idx / "Genome").write_text("STUB_GENOME\n")
+            p = sb.run(*common, "--arg", "protocol=10XV2",
+                       "--arg", "star_index=refs/pre_idx",
+                       "--arg", "star_feature=%s" % feat,
+                       "-t", "star_align", j=1, expect=1)
+            out = p.stdout + p.stderr
+            check("unsupported star_feature value" in out,
+                  "star unsupported feature %s: missing explicit fail-fast diagnostic: %s" %
+                  (feat, out[-600:]))
+            if feat == "Velocyto":
+                check("requires Gene" in out and "Gene Velocyto" in out,
+                      "star Velocyto-only: error must explain the Gene requirement: %s" % out[-600:])
+            check(len(sb.calls("STAR")) == 0,
+                  "star unsupported feature %s: STAR ran despite validation: %r" %
+                  (feat, [c["extra"] for c in sb.calls("STAR")]))
+            check(not (sb.repo / "results" / "star" / "S1" / "S1.Solo.out").exists()
+                  and not (sb.repo / "results" / "star" / "S1" / "S1.Log.final.out").exists(),
+                  "star unsupported feature %s: STAR output published" % feat)
+        finally:
+            sb.cleanup()
 
     # Gene Velocyto feature: separate --soloFeatures argv tokens, Gene conversion runs
     sb = Sandbox("star-gene-velocyto")
@@ -1120,10 +1132,35 @@ def test_star_branches():
                   "['Gene','Velocyto'], got %r" % toks)
             check("soloFeatures=Gene Velocyto" in al[0]["extra"],
                   "star Gene Velocyto: extra missing feature list: %r" % [c["extra"] for c in al])
-        check(sb.out("star", "S1", "S1.Solo.out", "Velocyto", "velocyto_raw").is_dir(),
-              "star Gene Velocyto: Velocyto rename missing")
+        for sub in ("velocyto_raw", "velocyto_filtered"):
+            for fn in ("barcodes.tsv.gz", "features.tsv.gz", "ambiguous.mtx.gz",
+                       "spliced.mtx.gz", "unspliced.mtx.gz"):
+                vf = sb.out("star", "S1", "S1.Solo.out", "Velocyto", sub, fn)
+                check(vf.is_file() and vf.stat().st_size > 0,
+                      "star Gene Velocyto: missing/nonempty file %s/%s" % (sub, fn))
         check(sb.out("star", "mtx_conversions", "S1", "S1_raw_matrix.h5ad").is_file(),
               "star Gene Velocyto: Gene conversion missing")
+    finally:
+        sb.cleanup()
+
+    # Empty Velocyto directories must fail the non-empty file check (the old
+    # directory-only check would have accepted these and published empty output).
+    sb = Sandbox("star-velocyto-empty")
+    try:
+        (sb.dir / "control" / "empty-velocyto").write_text("1\n")
+        idx = sb.repo / "refs" / "pre_idx"
+        idx.mkdir(parents=True)
+        (idx / "Genome").write_text("STUB_GENOME\n")
+        p = sb.run(*common, "--arg", "protocol=10XV2",
+                   "--arg", "star_index=refs/pre_idx",
+                   "--arg", "star_feature=Gene Velocyto",
+                   "-t", "star_align", j=1, expect=1)
+        out = p.stdout + p.stderr
+        check("Velocyto output file missing or empty" in out,
+              "star empty Velocyto: expected non-empty check diagnostic: %s" % out[-600:])
+        check(not (sb.repo / "results" / "star" / "S1" / "S1.Solo.out").exists()
+              and not (sb.repo / "results" / "star" / "S1" / "S1.Log.final.out").exists(),
+              "star empty Velocyto: empty dirs were published as success")
     finally:
         sb.cleanup()
 
@@ -1769,6 +1806,19 @@ def test_reference_prep_fail_closed():
               "empty input GTF filter: expected fail-closed diagnostic")
         check(not (sb.repo / "refs" / "empty_out.gtf").exists(),
               "empty input GTF filter: output created")
+
+        # empty input GTF source fix fails closed too (executed, not static)
+        (sb.repo / "refs" / "empty_source.gtf").write_text("")
+        p = sb.run("--arg", "gtf_source_fix=true",
+                   "--arg", "gtf_filtered=refs/empty_source.gtf",
+                   "--arg", "gtf_source_fixed=refs/fixed_out.gtf",
+                   "--arg", "fasta_gz=false", "--arg", "gtf_gz=false",
+                   "-t", "gtf_source_fix", j=1, expect=1)
+        out = p.stdout + p.stderr
+        check("gtf_source_fix input missing or empty" in out,
+              "empty input gtf_source_fix: expected fail-closed diagnostic: %s" % out[-600:])
+        check(not (sb.repo / "refs" / "fixed_out.gtf").exists(),
+              "empty input gtf_source_fix: output created")
     finally:
         sb.cleanup()
 
@@ -1916,27 +1966,26 @@ def test_malicious_reference_paths():
                     return True
             return False
 
-        # (tool, config key, bad path template, marker dir template or None)
+        # (tool, config key, bad path template). The "/" case is covered by the
+        # real safe_ref_path unit test; never pass "/" to a shell test (a guard
+        # regression would execute real rm -rf /). Markers live at the actual
+        # path each traversal resolves to relative to the workflow workdir.
         cases = [
-            ("cellranger", "transcriptome", "/", None),
-            ("cellranger", "transcriptome", "../protected_{i}", "protected_{i}"),
-            ("cellranger", "transcriptome", "refs/../protected_{i}", "protected_{i}"),
-            ("cellranger", "transcriptome", "refs/keep/../../protected_{i}", "protected_{i}"),
-            ("cellranger", "transcriptome", str(sb.dir / "protected_{i}"), "protected_{i}"),
-            ("cellrangerarc", "cellrangerarc_reference", "/", None),
-            ("cellrangerarc", "cellrangerarc_reference", "../protected_{i}", "protected_{i}"),
-            ("cellrangerarc", "cellrangerarc_reference", "refs/../protected_{i}", "protected_{i}"),
-            ("cellrangerarc", "cellrangerarc_reference", "refs/keep/../../protected_{i}", "protected_{i}"),
-            ("cellrangerarc", "cellrangerarc_reference", str(sb.dir / "protected_{i}"), "protected_{i}"),
+            ("cellranger", "transcriptome", "../protected_{i}"),
+            ("cellranger", "transcriptome", "refs/../protected_{i}"),
+            ("cellranger", "transcriptome", "refs/keep/../../protected_{i}"),
+            ("cellranger", "transcriptome", str(sb.dir / "protected_{i}")),
+            ("cellrangerarc", "cellrangerarc_reference", "../protected_{i}"),
+            ("cellrangerarc", "cellrangerarc_reference", "refs/../protected_{i}"),
+            ("cellrangerarc", "cellrangerarc_reference", "refs/keep/../../protected_{i}"),
+            ("cellrangerarc", "cellrangerarc_reference", str(sb.dir / "protected_{i}")),
         ]
-        for idx, (tool, key, tmpl, marker_tmpl) in enumerate(cases):
+        for idx, (tool, key, tmpl) in enumerate(cases):
             bad = tmpl.format(i=idx)
-            marker = None
-            if marker_tmpl:
-                pdir = sb.dir / marker_tmpl.format(i=idx)
-                pdir.mkdir(parents=True, exist_ok=True)
-                marker = pdir / "do-not-delete.txt"
-                marker.write_text("safe\n")
+            pdir = (sb.repo / bad).resolve()
+            pdir.mkdir(parents=True, exist_ok=True)
+            marker = pdir / "do-not-delete.txt"
+            marker.write_text("safe\n")
             if tool == "cellranger":
                 extra = ["--arg", "aligner=cellranger",
                          "--arg", "gtf_mkgtf=refs/refdata_genes.gtf",
@@ -1947,14 +1996,13 @@ def test_malicious_reference_paths():
             p = sb.run(*extra, "--arg", "skip_cellbender=true",
                        "--arg", "skip_fastqc=true", "--arg", "skip_multiqc=true",
                        j=1, expect=1)
-            if marker is not None:
-                check(marker_preserved(marker),
-                      "%s malicious path %r deleted/damaged protected marker" % (tool, bad))
-            if bad != "/":
-                out = p.stdout + p.stderr
-                check(any(s in out for s in ("unsafe reference output path", "outside the dedicated output root",
-                                             "must be a dedicated path under refs", "TMPDIR")),
-                      "%s malicious path %r: no safety diagnostic: %s" % (tool, bad, out[-500:]))
+            check(marker_preserved(marker),
+                  "%s malicious path %r deleted/damaged protected marker at %s" %
+                  (tool, bad, pdir))
+            out = p.stdout + p.stderr
+            check(any(s in out for s in ("unsafe reference output path", "outside the dedicated output root",
+                                         "must be a dedicated path under refs", "TMPDIR")),
+                  "%s malicious path %r: no safety diagnostic: %s" % (tool, bad, out[-500:]))
         check(keep_marker.is_file() and keep_marker.read_text() == "safe\n",
               "malicious reference paths damaged refs/keep")
 
@@ -2099,7 +2147,13 @@ def test_dryrun_branch_matrix():
                   "--arg", "star_feature=Velocyto")
         check(plan_has(pt, "mtx_to_h5ad_star_raw_cohort_S1", "skip")
               and plan_has(pt, "cellbender_removebackground_cohort_S1", "skip"),
-              "dry star Velocyto: downstream conversions not skipped")
+              "dry star unsupported Velocyto: downstream conversions not skipped")
+        pt = plan("--arg", "aligner=star", "--arg", "protocol=10XV2",
+                  "--arg", "star_feature=Gene Velocyto")
+        check(plan_has(pt, "star_align_cohort_S1", "run")
+              and plan_has(pt, "mtx_to_h5ad_star_raw_cohort_S1", "run")
+              and plan_has(pt, "cellbender_removebackground_cohort_S1", "run"),
+              "dry star Gene Velocyto: supported conversion chain not scheduled")
         pt = plan("--arg", "aligner=star", "--arg", "protocol=dropseq",
                   "--arg", "skip_cellbender=true")
         check(plan_has(pt, "mtx_to_h5ad_star_raw_cohort_S1", "run")

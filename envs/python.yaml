@@ -7,7 +7,7 @@
 # Full transitive closure: every resolved package from the linux-64
 # solve is pinned (channel::name=version=build), not just top-level inputs;
 # verified by test/env_audit.py (exact-pin audit).
-# helper-bundle-sha256: 608d4c762d460fe14a03c72d418560a0d7c74c7302d6eb083eca9041b8d3d968
+# helper-bundle-sha256: 1ed8fb834e9fb79fbf9b5a8bc5285704e661c99502e23be8cf8cf5bec312e9c7
 name: python39
 channels:
   - conda-forge

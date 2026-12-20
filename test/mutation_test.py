@@ -248,6 +248,46 @@ def mut_fastqc_declared_resources(repo):
             "mem_mb=$(( {effective_memory_mb} / {effective_threads} ))",
             "mem_mb=$(( {memory} / {threads} ))")
 
+def mut_star_quadratic_feature_set(repo):
+    replace(repo / "scripts/mtx_to_h5ad_star.py",
+            "            state_genes = set(adata_state.var_names.astype(str))\n"
+            "            missing_genes = [g for g in gene_ids if g not in state_genes]",
+            "            missing_genes = [g for g in gene_ids if g not in set(adata_state.var_names.astype(str))]")
+
+
+def mut_star_accepts_unsupported_feature(repo):
+    replace(repo / "main.oxoflow",
+            """    "Velocyto")
+        echo "ERROR: unsupported star_feature value 'Velocyto': STARsolo Velocyto requires Gene features; use 'Gene Velocyto'" >&2
+        exit 1
+        ;;
+    *)
+        echo "ERROR: unsupported star_feature value '{config.star_feature}': only 'Gene' and 'Gene Velocyto' are supported" >&2
+        exit 1
+        ;;
+esac""",
+            """    "Velocyto") NEEDS_VELOCYTO=1 ;;
+    *) NEEDS_VELOCYTO=0 ;;
+esac""")
+
+
+def mut_star_velocyto_dir_only_check(repo):
+    replace(repo / "main.oxoflow",
+            """if [ "$NEEDS_VELOCYTO" = "1" ]; then
+    for sub in raw filtered; do
+        [ -d "$SOLO/Velocyto/$sub" ] || { echo "ERROR: STARsolo Velocyto output directory missing: $SOLO/Velocyto/$sub" >&2; exit 1; }
+        for f in barcodes.tsv features.tsv ambiguous.mtx spliced.mtx unspliced.mtx; do
+            [ -s "$SOLO/Velocyto/$sub/$f" ] || { echo "ERROR: STARsolo Velocyto output file missing or empty: $SOLO/Velocyto/$sub/$f" >&2; exit 1; }
+        done
+    done
+fi""",
+            """if [ "$NEEDS_VELOCYTO" = "1" ]; then
+    for sub in raw filtered; do
+        [ -d "$SOLO/Velocyto/$sub" ] || { echo "ERROR: STARsolo Velocyto output directory missing: $SOLO/Velocyto/$sub" >&2; exit 1; }
+    done
+fi""")
+
+
 def main():
     # A real-script mutation only counts as caught if the unmutated real suite
     # passes with the chosen interpreter; otherwise imports would fake a catch.
@@ -333,6 +373,15 @@ def main():
              ["test/env_audit.py"])
     run_case("fastqc-declared-resources", mut_fastqc_declared_resources,
              ["test/check_contract.py"])
+    run_case("star-quadratic-feature-set", mut_star_quadratic_feature_set,
+             ["test/real_scripts_test.py"],
+             {"SCRNASEQ_REAL_ONLY": "test_star_velocyto_scale"})
+    run_case("star-accepts-unsupported-feature", mut_star_accepts_unsupported_feature,
+             ["test/run_branches.py"],
+             {"SCRNASEQ_TEST_ONLY": "test_star_branches"})
+    run_case("star-velocyto-dir-only-check", mut_star_velocyto_dir_only_check,
+             ["test/run_branches.py"],
+             {"SCRNASEQ_TEST_ONLY": "test_star_branches"})
     if failures:
         print("\n%d MUTATION FAILURE(S):" % len(failures))
         for f in failures:

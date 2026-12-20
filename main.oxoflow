@@ -164,7 +164,7 @@ kb_t2c = ""                 # optional intron_t2c.txt override
 # STARsolo
 star_index = ""             # pre-built STAR index dir; empty = build into refs/star_index
 star_index_legacy = false   # upgrade a legacy 2.6.x iGenomes index (genomeParameters rewrite)
-star_feature = "Gene"       # --soloFeatures (Gene | Gene Velocyto | ...)
+star_feature = "Gene"       # --soloFeatures (supported: Gene | Gene Velocyto)
 star_ignore_sjdbgtf = false # skip --sjdbGTFfile
 seq_center = ""             # --outSAMattrRGline CN field when set
 
@@ -1443,24 +1443,27 @@ if [ -n "$EXPECTED_CELLS" ]; then
         *[!0-9]*) echo "ERROR: expected_cells must be a positive integer: $EXPECTED_CELLS" >&2; exit 1 ;;
     esac
 fi
-if [ -z "{config.star_feature}" ]; then
-    echo "ERROR: star_feature must not be empty" >&2
-    exit 1
-fi
+# Supported STARsolo feature combinations for this port's Gene-matrix
+# conversion path are exactly 'Gene' and 'Gene Velocyto'. Other STARsolo
+# features (GeneFull, SJ, GeneFull_*) produce different Solo.out directory
+# names that the conversion rules do not read, and standalone Velocyto is
+# rejected by STAR 2.7.10b itself (cell filtering indexes featureInd[Gene]).
+# Fail closed before STAR runs rather than letting STAR succeed and downstream
+# conversion fail.
+case "{config.star_feature}" in
+    "Gene") NEEDS_VELOCYTO=0 ;;
+    "Gene Velocyto") NEEDS_VELOCYTO=1 ;;
+    "Velocyto")
+        echo "ERROR: unsupported star_feature value 'Velocyto': STARsolo Velocyto requires Gene features; use 'Gene Velocyto'" >&2
+        exit 1
+        ;;
+    *)
+        echo "ERROR: unsupported star_feature value '{config.star_feature}': only 'Gene' and 'Gene Velocyto' are supported" >&2
+        exit 1
+        ;;
+esac
 SOLO_FEATURES=()
 read -r -a SOLO_FEATURES <<< "{config.star_feature}"
-if [ "${#SOLO_FEATURES[@]}" -eq 0 ]; then
-    echo "ERROR: star_feature must name at least one STARsolo feature" >&2
-    exit 1
-fi
-NEEDS_VELOCYTO=0
-for feat in "${SOLO_FEATURES[@]}"; do
-    case "$feat" in
-        Gene|GeneFull|Velocyto|SJ|GeneFull_ExonOverIntron|GeneFull_Ex50pAS) ;;
-        *) echo "ERROR: unsupported STARsolo feature token: $feat" >&2; exit 1 ;;
-    esac
-    if [ "$feat" = "Velocyto" ]; then NEEDS_VELOCYTO=1; fi
-done
 # upstream ext.args: --readFilesCommand zcat --runDirPerm All_RWX --outWigType bedGraph --twopassMode Basic
 # --outSAMtype BAM SortedByCoordinate --limitBAMsortRAM <memory>; reads passed REVERSE first.
 # Build STAR argv as an array and pass every path/value quoted; --soloFeatures
@@ -1494,6 +1497,14 @@ fi
 SOLO="$WORK/{sample}.Solo.out"
 [ -d "$SOLO" ] || { echo "ERROR: STAR did not produce $SOLO" >&2; exit 1; }
 [ -s "$WORK/{sample}.Log.final.out" ] || { echo "ERROR: STAR did not produce {sample}.Log.final.out" >&2; exit 1; }
+if [ "$NEEDS_VELOCYTO" = "1" ]; then
+    for sub in raw filtered; do
+        [ -d "$SOLO/Velocyto/$sub" ] || { echo "ERROR: STARsolo Velocyto output directory missing: $SOLO/Velocyto/$sub" >&2; exit 1; }
+        for f in barcodes.tsv features.tsv ambiguous.mtx spliced.mtx unspliced.mtx; do
+            [ -s "$SOLO/Velocyto/$sub/$f" ] || { echo "ERROR: STARsolo Velocyto output file missing or empty: $SOLO/Velocyto/$sub/$f" >&2; exit 1; }
+        done
+    done
+fi
 # upstream compresses the tsv/mtx files inside Solo.out before publishing
 find "$SOLO" \\( -name "*.tsv" -o -name "*.mtx" \\) -exec gzip {} \\;
 if [ -d "$SOLO/Velocyto" ]; then
@@ -1504,6 +1515,7 @@ if [ "$NEEDS_VELOCYTO" = "1" ]; then
     [ -d "$SOLO/Velocyto/velocyto_raw" ] || { echo "ERROR: STARsolo Velocyto output missing: $SOLO/Velocyto/velocyto_raw" >&2; exit 1; }
     [ -d "$SOLO/Velocyto/velocyto_filtered" ] || { echo "ERROR: STARsolo Velocyto output missing: $SOLO/Velocyto/velocyto_filtered" >&2; exit 1; }
 fi
+
 # fresh output tree: stale results/star/{sample} would make mv nest inside itself
 OUT_DIR="results/star/{sample}"
 rm -rf "$OUT_DIR"
@@ -1886,7 +1898,7 @@ description = "Convert STARsolo Gene/raw counts to h5ad (input_type=raw)"
 input = ["results/star/{sample}/{sample}.Solo.out"]
 output = ["results/star/mtx_conversions/{sample}/{sample}_raw_matrix.h5ad"]
 depends_on = ["star_align"]
-when = "config.aligner == 'star' && config.star_feature != 'Velocyto' && config.protocol != 'smartseq'"
+when = "config.aligner == 'star' && (config.star_feature == 'Gene' || config.star_feature == 'Gene Velocyto') && config.protocol != 'smartseq'"
 shell = """
 set -euo pipefail; [ -d "{input}/Gene/raw" ] || { echo "ERROR: STAR Solo.out/Gene/raw missing under {input}" >&2; exit 1; }; python3 scripts/mtx_to_h5ad_star.py --input "{input}/Gene/raw" --output "{output}" --sample "{sample}"; [ -s "{output}" ] || { echo "ERROR: mtx_to_h5ad_star_raw did not produce {output}" >&2; exit 1; }
 """
@@ -1905,7 +1917,7 @@ description = "Convert STARsolo Gene/filtered counts to h5ad (input_type=filtere
 input = ["results/star/{sample}/{sample}.Solo.out"]
 output = ["results/star/mtx_conversions/{sample}/{sample}_filtered_matrix.h5ad"]
 depends_on = ["star_align"]
-when = "config.aligner == 'star' && config.star_feature != 'Velocyto' && config.protocol != 'smartseq' && config.protocol != 'dropseq'"
+when = "config.aligner == 'star' && (config.star_feature == 'Gene' || config.star_feature == 'Gene Velocyto') && config.protocol != 'smartseq' && config.protocol != 'dropseq'"
 shell = """
 set -euo pipefail; [ -d "{input}/Gene/filtered" ] || { echo "ERROR: STAR Solo.out/Gene/filtered missing under {input}" >&2; exit 1; }; python3 scripts/mtx_to_h5ad_star.py --input "{input}/Gene/filtered" --output "{output}" --sample "{sample}"; [ -s "{output}" ] || { echo "ERROR: mtx_to_h5ad_star_filtered did not produce {output}" >&2; exit 1; }
 """
@@ -1930,7 +1942,7 @@ output = [
     "results/{config.aligner}/{sample}/cellbender_removebackground/{sample}_cell_barcodes.csv",
     "results/{config.aligner}/{sample}/cellbender_removebackground/{sample}_filtered.h5",
 ]
-when = "!config.skip_cellbender && config.aligner != 'cellrangerarc' && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+when = "!config.skip_cellbender && config.aligner != 'cellrangerarc' && !(config.aligner == 'star' && (config.protocol == 'smartseq' || (config.star_feature != 'Gene' && config.star_feature != 'Gene Velocyto')))"
 shell = """
 set -euo pipefail
 command -v cellbender >/dev/null 2>&1 || { echo "ERROR: cellbender not found in envs/cellbender.yaml" >&2; exit 1; }
@@ -1981,7 +1993,7 @@ input = [
     "results/{config.aligner}/{sample}/cellbender_removebackground/{sample}_cell_barcodes.csv",
 ]
 output = ["results/{config.aligner}/mtx_conversions/{sample}/{sample}_cellbender_filter_matrix.h5ad"]
-when = "!config.skip_cellbender && config.aligner != 'cellrangerarc' && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+when = "!config.skip_cellbender && config.aligner != 'cellrangerarc' && !(config.aligner == 'star' && (config.protocol == 'smartseq' || (config.star_feature != 'Gene' && config.star_feature != 'Gene Velocyto')))"
 shell = """
 set -euo pipefail; python3 scripts/barcodes.py --h5ad "{input[0]}" --barcodes "{input[1]}" --output "{output}"; [ -s "{output}" ] || { echo "ERROR: anndata_barcodes did not produce {output}" >&2; exit 1; }
 """
@@ -2007,7 +2019,7 @@ expand_inputs = [
     { pattern = "results/{config.aligner}/mtx_conversions/{sample}/{sample}_filtered_matrix.h5ad", variables = { sample = "config.samples_list" } }
 ]
 output = ["results/{config.aligner}/mtx_conversions/combined_filtered_matrix.h5ad"]
-when = "config.aligner != 'simpleaf' && config.protocol != 'smartseq' && !(config.aligner == 'star' && config.protocol == 'dropseq') && !(config.aligner == 'kallisto' && config.protocol == 'dropseq') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+when = "config.aligner != 'simpleaf' && config.protocol != 'smartseq' && !(config.aligner == 'star' && config.protocol == 'dropseq') && !(config.aligner == 'kallisto' && config.protocol == 'dropseq') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || (config.star_feature != 'Gene' && config.star_feature != 'Gene Velocyto')))"
 shell = """
 set -euo pipefail
 INPUTS=()
@@ -2034,7 +2046,7 @@ expand_inputs = [
     { pattern = "results/{config.aligner}/mtx_conversions/{sample}/{sample}_cellbender_filter_matrix.h5ad", variables = { sample = "config.samples_list" } }
 ]
 output = ["results/{config.aligner}/mtx_conversions/combined_cellbender_filter_matrix.h5ad"]
-when = "!config.skip_cellbender && config.aligner != 'cellrangerarc' && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+when = "!config.skip_cellbender && config.aligner != 'cellrangerarc' && !(config.aligner == 'star' && (config.protocol == 'smartseq' || (config.star_feature != 'Gene' && config.star_feature != 'Gene Velocyto')))"
 shell = """
 set -euo pipefail
 INPUTS=()
@@ -2061,7 +2073,7 @@ expand_inputs = [
     { pattern = "results/{config.aligner}/mtx_conversions/{sample}/{sample}_raw_matrix.h5ad", variables = { sample = "config.samples_list" } }
 ]
 output = ["results/{config.aligner}/mtx_conversions/combined_raw_matrix.h5ad"]
-when = "(config.skip_cellbender || config.aligner == 'cellrangerarc') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+when = "(config.skip_cellbender || config.aligner == 'cellrangerarc') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || (config.star_feature != 'Gene' && config.star_feature != 'Gene Velocyto')))"
 shell = """
 set -euo pipefail
 INPUTS=()
@@ -2091,7 +2103,7 @@ output = [
     "results/{config.aligner}/mtx_conversions/{sample}/{sample}_filtered_matrix.seurat.rds",
     "results/{config.aligner}/mtx_conversions/{sample}/{sample}_filtered_matrix.sce.rds",
 ]
-when = "config.aligner != 'simpleaf' && config.protocol != 'smartseq' && !(config.aligner == 'star' && config.protocol == 'dropseq') && !(config.aligner == 'kallisto' && config.protocol == 'dropseq') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+when = "config.aligner != 'simpleaf' && config.protocol != 'smartseq' && !(config.aligner == 'star' && config.protocol == 'dropseq') && !(config.aligner == 'kallisto' && config.protocol == 'dropseq') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || (config.star_feature != 'Gene' && config.star_feature != 'Gene Velocyto')))"
 shell = """
 set -euo pipefail; [ -s "{input}" ] || { echo "ERROR: anndatar_convert input h5ad missing: {input}" >&2; exit 1; }; Rscript scripts/anndatar_convert.R --input="{input}" --output-seurat="{output[0]}" --output-sce="{output[1]}"; [ -s "{output[0]}" ] || { echo "ERROR: anndatar_convert did not produce {output[0]}" >&2; exit 1; }; [ -s "{output[1]}" ] || { echo "ERROR: anndatar_convert did not produce {output[1]}" >&2; exit 1; }
 """
@@ -2112,7 +2124,7 @@ output = [
     "results/{config.aligner}/mtx_conversions/{sample}/{sample}_cellbender_filter_matrix.seurat.rds",
     "results/{config.aligner}/mtx_conversions/{sample}/{sample}_cellbender_filter_matrix.sce.rds",
 ]
-when = "!config.skip_cellbender && config.aligner != 'cellrangerarc' && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+when = "!config.skip_cellbender && config.aligner != 'cellrangerarc' && !(config.aligner == 'star' && (config.protocol == 'smartseq' || (config.star_feature != 'Gene' && config.star_feature != 'Gene Velocyto')))"
 shell = """
 set -euo pipefail; [ -s "{input}" ] || { echo "ERROR: anndatar_convert input h5ad missing: {input}" >&2; exit 1; }; Rscript scripts/anndatar_convert.R --input="{input}" --output-seurat="{output[0]}" --output-sce="{output[1]}"; [ -s "{output[0]}" ] || { echo "ERROR: anndatar_convert did not produce {output[0]}" >&2; exit 1; }; [ -s "{output[1]}" ] || { echo "ERROR: anndatar_convert did not produce {output[1]}" >&2; exit 1; }
 """
@@ -2133,7 +2145,7 @@ output = [
     "results/{config.aligner}/mtx_conversions/{sample}/{sample}_raw_matrix.seurat.rds",
     "results/{config.aligner}/mtx_conversions/{sample}/{sample}_raw_matrix.sce.rds",
 ]
-when = "(config.skip_cellbender || config.aligner == 'cellrangerarc') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+when = "(config.skip_cellbender || config.aligner == 'cellrangerarc') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || (config.star_feature != 'Gene' && config.star_feature != 'Gene Velocyto')))"
 shell = """
 set -euo pipefail; [ -s "{input}" ] || { echo "ERROR: anndatar_convert input h5ad missing: {input}" >&2; exit 1; }; Rscript scripts/anndatar_convert.R --input="{input}" --output-seurat="{output[0]}" --output-sce="{output[1]}"; [ -s "{output[0]}" ] || { echo "ERROR: anndatar_convert did not produce {output[0]}" >&2; exit 1; }; [ -s "{output[1]}" ] || { echo "ERROR: anndatar_convert did not produce {output[1]}" >&2; exit 1; }
 """
@@ -2154,7 +2166,7 @@ output = [
     "results/{config.aligner}/mtx_conversions/combined_filtered_matrix.seurat.rds",
     "results/{config.aligner}/mtx_conversions/combined_filtered_matrix.sce.rds",
 ]
-when = "config.aligner != 'simpleaf' && config.protocol != 'smartseq' && !(config.aligner == 'star' && config.protocol == 'dropseq') && !(config.aligner == 'kallisto' && config.protocol == 'dropseq') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+when = "config.aligner != 'simpleaf' && config.protocol != 'smartseq' && !(config.aligner == 'star' && config.protocol == 'dropseq') && !(config.aligner == 'kallisto' && config.protocol == 'dropseq') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || (config.star_feature != 'Gene' && config.star_feature != 'Gene Velocyto')))"
 shell = """
 set -euo pipefail; [ -s "{input}" ] || { echo "ERROR: anndatar_convert input h5ad missing: {input}" >&2; exit 1; }; Rscript scripts/anndatar_convert.R --input="{input}" --output-seurat="{output[0]}" --output-sce="{output[1]}"; [ -s "{output[0]}" ] || { echo "ERROR: anndatar_convert did not produce {output[0]}" >&2; exit 1; }; [ -s "{output[1]}" ] || { echo "ERROR: anndatar_convert did not produce {output[1]}" >&2; exit 1; }
 """
@@ -2175,7 +2187,7 @@ output = [
     "results/{config.aligner}/mtx_conversions/combined_cellbender_filter_matrix.seurat.rds",
     "results/{config.aligner}/mtx_conversions/combined_cellbender_filter_matrix.sce.rds",
 ]
-when = "!config.skip_cellbender && config.aligner != 'cellrangerarc' && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+when = "!config.skip_cellbender && config.aligner != 'cellrangerarc' && !(config.aligner == 'star' && (config.protocol == 'smartseq' || (config.star_feature != 'Gene' && config.star_feature != 'Gene Velocyto')))"
 shell = """
 set -euo pipefail; [ -s "{input}" ] || { echo "ERROR: anndatar_convert input h5ad missing: {input}" >&2; exit 1; }; Rscript scripts/anndatar_convert.R --input="{input}" --output-seurat="{output[0]}" --output-sce="{output[1]}"; [ -s "{output[0]}" ] || { echo "ERROR: anndatar_convert did not produce {output[0]}" >&2; exit 1; }; [ -s "{output[1]}" ] || { echo "ERROR: anndatar_convert did not produce {output[1]}" >&2; exit 1; }
 """
@@ -2196,7 +2208,7 @@ output = [
     "results/{config.aligner}/mtx_conversions/combined_raw_matrix.seurat.rds",
     "results/{config.aligner}/mtx_conversions/combined_raw_matrix.sce.rds",
 ]
-when = "(config.skip_cellbender || config.aligner == 'cellrangerarc') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || config.star_feature == 'Velocyto'))"
+when = "(config.skip_cellbender || config.aligner == 'cellrangerarc') && !(config.aligner == 'star' && (config.protocol == 'smartseq' || (config.star_feature != 'Gene' && config.star_feature != 'Gene Velocyto')))"
 shell = """
 set -euo pipefail; [ -s "{input}" ] || { echo "ERROR: anndatar_convert input h5ad missing: {input}" >&2; exit 1; }; Rscript scripts/anndatar_convert.R --input="{input}" --output-seurat="{output[0]}" --output-sce="{output[1]}"; [ -s "{output[0]}" ] || { echo "ERROR: anndatar_convert did not produce {output[0]}" >&2; exit 1; }; [ -s "{output[1]}" ] || { echo "ERROR: anndatar_convert did not produce {output[1]}" >&2; exit 1; }
 """
@@ -2226,9 +2238,13 @@ VERSIONS=results/pipeline_info/nf_core_scrnaseq_software_mqc_versions.yml
 : > "$VERSIONS"
 STAR_DETAILS_SKIP=0
 if [ "{config.aligner}" = "star" ]; then
-    if [ "{config.protocol}" = "smartseq" ] || [ "{config.star_feature}" = "Velocyto" ]; then
+    if [ "{config.protocol}" = "smartseq" ]; then
         STAR_DETAILS_SKIP=1
     fi
+    case "{config.star_feature}" in
+        "Gene"|"Gene Velocyto") ;;
+        *) STAR_DETAILS_SKIP=1 ;;
+    esac
 fi
 CELLBENDER_RAN=0
 if [ "{config.skip_cellbender}" != "true" ] && [ "{config.aligner}" != "cellrangerarc" ] && [ "$STAR_DETAILS_SKIP" != "1" ]; then

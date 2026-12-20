@@ -103,11 +103,12 @@ def _mtx_to_adata(
 
     velocyto_dir = _velocyto_dir_for_input(input)
     if velocyto_dir is not None:
+        adata_barcodes = set(adata.obs_names.astype(str))
+        gene_ids = adata.var["gene_ids"].astype(str).values
         for matrix in ["ambiguous", "spliced", "unspliced"]:
             adata_state = _read_velocyto_matrix(velocyto_dir, matrix)
 
             # Match Gene barcodes; cells absent from Velocyto get zero rows.
-            adata_barcodes = set(adata.obs_names.astype(str))
             state_barcodes = set(adata_state.obs_names.astype(str))
             if state_barcodes and not (adata_barcodes & state_barcodes):
                 raise ValueError(
@@ -121,8 +122,10 @@ def _mtx_to_adata(
                     var=adata_state.var.copy(),
                 )
                 adata_state = concat([adata_state, adata_missing], join="outer")
-            gene_ids = adata.var["gene_ids"].astype(str).values
-            missing_genes = [g for g in gene_ids if g not in set(adata_state.var_names)]
+            # Build the feature set once per matrix; rebuilding it per gene is
+            # O(G^2) and stalls realistic 30k-60k-feature STAR references.
+            state_genes = set(adata_state.var_names.astype(str))
+            missing_genes = [g for g in gene_ids if g not in state_genes]
             if missing_genes:
                 raise ValueError(
                     "Velocyto %s is missing %d STAR Gene feature(s), e.g. %s"
