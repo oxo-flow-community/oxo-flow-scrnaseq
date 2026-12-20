@@ -1,7 +1,8 @@
 #!/usr/bin/env python
 
 # Port of nf-core/scrnaseq 4.2.0 modules/local/mtx_to_h5ad/templates/mtx_to_h5ad_kallisto.py
-# Logic is identical; the Nextflow "${...}" substitutions are replaced by CLI arguments.
+# Logic follows upstream; shared barcode sets are ordered deterministically (sorted)
+# before missing-cell zero-fill; the Nextflow "${...}" substitutions are replaced by CLI arguments.
 # SPDX-License-Identifier: MIT (upstream) — see NOTICE.md
 
 # Set numba cache dir to current working directory (which is a writable mount also in containers)
@@ -81,10 +82,13 @@ if __name__ == "__main__":
         )
 
         # The barcodes of spliced / non-spliced are not necessarily the same.
-        # We fill the missing barcodes with zeros
-        all_barcodes = list(set(unspliced.obs_names) | set(spliced.obs_names))
-        missing_spliced = list(set(all_barcodes) - set(spliced.obs_names))
-        missing_unspliced = list(set(all_barcodes) - set(unspliced.obs_names))
+        # We fill the missing barcodes with zeros. Sort every derived list so
+        # output obs order and missing-cell rows never depend on PYTHONHASHSEED.
+        all_barcodes = sorted(set(unspliced.obs_names) | set(spliced.obs_names))
+        spliced_set = set(spliced.obs_names)
+        unspliced_set = set(unspliced.obs_names)
+        missing_spliced = [b for b in all_barcodes if b not in spliced_set]
+        missing_unspliced = [b for b in all_barcodes if b not in unspliced_set]
         ad_missing_spliced = AnnData(
             X=csr_matrix((len(missing_spliced), spliced.shape[1])),
             obs=pd.DataFrame(index=missing_spliced),
@@ -129,11 +133,14 @@ if __name__ == "__main__":
         )
 
         # The barcodes of nascent / mature / ambiguous are not necessarily the same.
-        # We fill the missing barcodes with zeros
-        all_barcodes = list(set(nascent.obs_names) | set(mature.obs_names) | set(ambiguous.obs_names))
-        missing_nascent = list(set(all_barcodes) - set(nascent.obs_names))
-        missing_mature = list(set(all_barcodes) - set(mature.obs_names))
-        missing_ambiguous = list(set(all_barcodes) - set(ambiguous.obs_names))
+        # We fill the missing barcodes with zeros. Keep deterministic sorted order.
+        all_barcodes = sorted(set(nascent.obs_names) | set(mature.obs_names) | set(ambiguous.obs_names))
+        nascent_set = set(nascent.obs_names)
+        mature_set = set(mature.obs_names)
+        ambiguous_set = set(ambiguous.obs_names)
+        missing_nascent = [b for b in all_barcodes if b not in nascent_set]
+        missing_mature = [b for b in all_barcodes if b not in mature_set]
+        missing_ambiguous = [b for b in all_barcodes if b not in ambiguous_set]
 
         ad_missing_nascent = AnnData(
             X=csr_matrix((len(missing_nascent), nascent.shape[1])),

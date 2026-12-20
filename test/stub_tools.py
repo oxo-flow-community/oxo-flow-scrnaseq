@@ -379,7 +379,16 @@ def cmd_STAR(args):
     prefix = opt(args, "--outFileNamePrefix", default="")
     reads = opt_multi(args, "--readFilesIn", 2)
     solo_type = opt(args, "--soloType", default="")
-    solo_feat = opt(args, "--soloFeatures", default="Gene")
+    solo_feat_tokens = opt_until_flag(args, "--soloFeatures")
+    if not solo_feat_tokens:
+        die("STAR: --soloFeatures missing")
+    valid_feats = {"Gene", "GeneFull", "Velocyto", "SJ",
+                   "GeneFull_ExonOverIntron", "GeneFull_Ex50pAS"}
+    for tok in solo_feat_tokens:
+        if tok not in valid_feats:
+            die("STAR: invalid --soloFeatures token %r (expected separate valid tokens, got %r)" %
+                (tok, solo_feat_tokens))
+    solo_feat = " ".join(solo_feat_tokens)
     whitelist = opt(args, "--soloCBwhitelist", default="")
     umilen = opt(args, "--soloUMIlen", default="")
     cellfilter = " ".join(opt_until_flag(args, "--soloCellFilter"))
@@ -420,7 +429,7 @@ def cmd_STAR(args):
         write(os.path.join(d, "matrix.mtx"), "%%MatrixMarket\n3 2 1\n")
         write(os.path.join(d, "barcodes.tsv"), "AAACCTGAGAAACCAT\n")
         write(os.path.join(d, "features.tsv"), "gene1\tgene1\tGene Expression\n")
-    if "Velocyto" in " ".join(args):
+    if "Velocyto" in solo_feat_tokens:
         os.makedirs(prefix + "Solo.out/Velocyto/raw", exist_ok=True)
         os.makedirs(prefix + "Solo.out/Velocyto/filtered", exist_ok=True)
     for suffix in ("Log.final.out", "Log.out", "Log.progress.out"):

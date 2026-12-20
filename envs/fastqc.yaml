@@ -12,6 +12,7 @@ dependencies:
   - conda-forge::bzip2=1.0.8=hda65f42_10
   - conda-forge::ca-certificates=2026.11.20=hbd8a1cb_0
   - conda-forge::cairo=1.18.6=h9f5ca07_3
+  - conda-forge::coreutils=9.5=hd590300_0
   - bioconda::fastqc=0.12.1=hdfd78af_0
   - conda-forge::font-ttf-dejavu-sans-mono=2.37=hc364b38_1
   - conda-forge::font-ttf-inconsolata=3.000=hc364b38_1
@@ -37,6 +38,7 @@ dependencies:
   - conda-forge::libfreetype=2.15.0=hfc2019e_2
   - conda-forge::libfreetype6=2.15.0=h2c64f3f_2
   - conda-forge::libgcc=16.2.0=ha9f2e26_8
+  - conda-forge::libgcc-ng=16.2.0=h69a702a_8
   - conda-forge::libglib=2.90.3=hb382ddc_0
   - conda-forge::libgomp=16.2.0=he0feb66_8
   - conda-forge::libharfbuzz=15.2.0=h3ca84f1_1

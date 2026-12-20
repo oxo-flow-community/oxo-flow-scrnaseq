@@ -16,3 +16,6 @@ refs/*
 !refs/refdata.fa.gz
 !refs/refdata.gtf.gz
 !refs/cellranger_multi_metadata.tsv
+
+# local real-script test venv
+.test-venv/

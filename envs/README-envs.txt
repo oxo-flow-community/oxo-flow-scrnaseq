@@ -10,7 +10,7 @@ transitive closure from a linux-64 solve with conda 24.9.1/libmamba,
 CONDA_SUBDIR=linux-64, CONDA_OVERRIDE_GLIBC=2.17, CONDA_OVERRIDE_LINUX=5.10;
 every package line is channel::name=version=build, not just top-level pins):
 
-  fastqc.yaml              fastqc                      fastqc rule
+  fastqc.yaml              fastqc 0.12.1 + coreutils  fastqc rule
   gzip.yaml                coreutils/grep/gzip/...     gunzip_fasta, gunzip_gtf,
                            (upstream GUNZIP env)       collect_versions, workflow_summary
   python.yaml              python 3.9.5                gtf_gene_filter, methods_description
@@ -18,16 +18,19 @@ every package line is channel::name=version=build, not just top-level pins):
                            (readlink -f needs coreutils)
   proprietary.yaml         coreutils+gawk+python       all 8 Cell Ranger / cellranger-arc rules
   simpleaf.yaml            simpleaf/alevin-fry/         simpleaf_index, simpleaf_quant
-                           piscem/salmon
+                           piscem/salmon + coreutils
   qcatch.yaml              qcatch 0.2.12 + scrublet    qcatch
-                           0.2.3 + pinned bioconda
-                           recipe closure
+                           0.2.3 + coreutils + pinned
+                           bioconda recipe closure
   kb-python.yaml           kb-python 0.28.2 (build     kallistobustools_ref_standard,
                            _2 bundles kallisto +       kallistobustools_ref_velocity,
                            bustools binaries) +        kallistobustools_count
-                           pinned Python closure
+                           coreutils + pinned Python
+                           closure
   star_genomegenerate.yaml htslib/samtools/star/gawk    star_genomegenerate
-  star_align.yaml          star 2.7.10b + coreutils/gzip star_align
+                           + coreutils
+  star_align.yaml          star 2.7.10b + coreutils/     star_align
+                           findutils/gzip
   scanpy.yaml              scanpy 1.10.2 + python       9 mtx_to_h5ad_* + 3 concat_h5ad_*
                            3.11.18, anndata 0.11.4,     rules
                            pandas 2.3.0, igraph 0.10.8,
@@ -36,12 +39,13 @@ every package line is channel::name=version=build, not just top-level pins):
                            2.3.0, python 3.12.11,
                            pyyaml 6.0.2
   cellbender.yaml          cellbender 0.3.2 + python    cellbender_removebackground
-                           3.7.12 torch closure
+                           3.7.12 coreutils + torch
+                           closure
   anndatar.yaml            anndataR 1.0.2, rhdf5        6 anndatar_convert_* rules
                            2.54.1, SingleCellExperiment
                            1.32.0, Seurat 5.5.0,
                            SeuratObject 5.4.0, R 4.5.2
-  multiqc.yaml             multiqc 1.34                multiqc
+  multiqc.yaml             multiqc 1.34 + coreutils    multiqc
 
 Proprietary boundary
 --------------------
@@ -73,11 +77,16 @@ Notes
   files (python, scanpy, anndata, anndatar, multiqc, proprietary, simpleaf,
   qcatch, star_align, cellbender) embed `# helper-bundle-sha256: <sha256>`
   over those files so helper edits change the content-addressed env key.
-  New in this revision: scripts/cleanup_scratch.sh (EXIT-trap scratch cleanup
-  used by the shell rules) and scripts/cellranger_multi_barcodes.py
-  (validated barcode-table parser). test/env_audit.py verifies each hash and
-  fails if a helper is edited without updating the spec.
+  Helpers include scripts/cleanup_scratch.sh (EXIT-trap scratch cleanup),
+  scripts/cellranger_multi_barcodes.py (validated barcode-table parser) and
+  scripts/safe_ref_path.py (validates destructive reference output paths);
+  test/env_audit.py verifies each hash and fails if a helper is edited
+  without updating the spec.
 - Full closure pins include qcatch's resolved anndata 0.12.19 and scrublet
-  0.2.3; cellbender's 229-package python 3.7/torch closure; anndatar's
-  266-package R 4.5/Bioconductor closure; kb-python's 176-package python 3.8
+  0.2.3; cellbender's 230-package python 3.7/torch closure; anndatar's
+  266-package R 4.5/Bioconductor closure; kb-python's 177-package python 3.8
   closure; and all other transitive dependencies (libgcc, openssl, etc.).
+- Rules rely on realpath/mktemp/readlink from the environment, so specs whose
+  shells invoke them pin conda-forge coreutils 9.5 (and findutils 4.10.0 for
+  star_align) instead of assuming host utilities. test/env_audit.py enforces
+  these required packages per spec.

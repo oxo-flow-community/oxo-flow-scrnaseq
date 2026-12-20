@@ -45,7 +45,7 @@ class Sandbox:
             ROOT, self.repo,
             ignore=shutil.ignore_patterns(
                 ".git", ".oxo-flow", "results", "logs", "__pycache__",
-                "*.pyc", ".*-tmp.oxoflow"),
+                ".test-venv", "*.pyc", ".*-tmp.oxoflow"),
         )
         self.bin = self.dir / "bin"
         self.bin.mkdir()
@@ -920,6 +920,9 @@ def test_star_branches():
         rg_tokens = flag_tokens(al[0]["args"], "--outSAMattrRGline")
         check(rg_tokens == ["ID:S1", "SM:S1"],
               "star RG: expected exact argv tokens ['ID:S1','SM:S1'], got %r" % rg_tokens)
+        feat_tokens = flag_tokens(al[0]["args"], "--soloFeatures")
+        check(feat_tokens == ["Gene"],
+              "star default: expected --soloFeatures token ['Gene'], got %r" % feat_tokens)
         check(not any(("'" in a or '"' in a) for a in al[0]["args"]),
               "star RG: literal quote reached STAR argv: %r" % al[0]["args"])
         for needle in ("sub=align", "refs/star_index/star",
@@ -1089,6 +1092,10 @@ def test_star_branches():
         p = sb.run(*common, "--arg", "protocol=10XV2", "--arg", "star_feature=Velocyto")
         if p.returncode != 0:
             return
+        alv = [c for c in sb.calls("STAR") if "sub=align" in c["extra"]]
+        check(len(alv) == 1 and flag_tokens(alv[0]["args"], "--soloFeatures") == ["Velocyto"],
+              "star Velocyto: expected single --soloFeatures Velocyto token: %r" %
+              [flag_tokens(c["args"], "--soloFeatures") for c in alv])
         check(sb.out("star", "S1", "S1.Solo.out", "Velocyto", "velocyto_raw").is_dir(),
               "star Velocyto: Velocyto/raw was not renamed to velocyto_raw")
         check(not sb.out("star", "mtx_conversions").exists(),
@@ -1098,15 +1105,21 @@ def test_star_branches():
     finally:
         sb.cleanup()
 
-    # Gene Velocyto feature: quoted --soloFeatures survives shell, Gene conversion runs
+    # Gene Velocyto feature: separate --soloFeatures argv tokens, Gene conversion runs
     sb = Sandbox("star-gene-velocyto")
     try:
         p = sb.run(*common, "--arg", "protocol=10XV2", "--arg", "star_feature=Gene Velocyto")
         if p.returncode != 0:
             return
         al = [c for c in sb.calls("STAR") if "sub=align" in c["extra"]]
-        check(len(al) == 1 and "soloFeatures=Gene Velocyto" in al[0]["extra"],
-              "star Gene Velocyto: --soloFeatures was split: %r" % [c["extra"] for c in al])
+        check(len(al) == 1, "star Gene Velocyto: STAR align not called")
+        if al:
+            toks = flag_tokens(al[0]["args"], "--soloFeatures")
+            check(toks == ["Gene", "Velocyto"],
+                  "star Gene Velocyto: expected separate --soloFeatures tokens "
+                  "['Gene','Velocyto'], got %r" % toks)
+            check("soloFeatures=Gene Velocyto" in al[0]["extra"],
+                  "star Gene Velocyto: extra missing feature list: %r" % [c["extra"] for c in al])
         check(sb.out("star", "S1", "S1.Solo.out", "Velocyto", "velocyto_raw").is_dir(),
               "star Gene Velocyto: Velocyto rename missing")
         check(sb.out("star", "mtx_conversions", "S1", "S1_raw_matrix.h5ad").is_file(),
@@ -1693,6 +1706,278 @@ def test_cellbender_fail_closed():
         sb.cleanup()
 
 
+def test_reference_prep_fail_closed():
+    sb = Sandbox("ref-prep-fail")
+    try:
+        # corrupt gzip FASTA fails gzip -t; no output published
+        (sb.repo / "refs" / "corrupt.fa.gz").write_bytes(b"\x1f\x8b\x08\x00not-a-valid-gzip")
+        p = sb.run("--arg", "fasta=refs/corrupt.fa.gz",
+                   "--arg", "fasta_prepared=refs/corrupt.fa",
+                   "-t", "gunzip_fasta", j=1, expect=1)
+        out = p.stdout + p.stderr
+        check("ERROR: gzip FASTA input is truncated or corrupt" in out,
+              "corrupt gzip FASTA: expected gzip -t failure diagnostic: %s" % out[-500:])
+        check(not (sb.repo / "refs" / "corrupt.fa").exists(),
+              "corrupt gzip FASTA: output created on failure")
+
+        # valid gzip of empty stream -> decompressed output empty -> fail closed
+        (sb.repo / "refs" / "empty.fa.gz").write_bytes(gzip.compress(b""))
+        p = sb.run("--arg", "fasta=refs/empty.fa.gz",
+                   "--arg", "fasta_prepared=refs/empty.fa",
+                   "-t", "gunzip_fasta", j=1, expect=1)
+        check("empty" in (p.stdout + p.stderr).lower(),
+              "empty gzip FASTA: expected empty-output diagnostic")
+        check(not (sb.repo / "refs" / "empty.fa").exists(),
+              "empty gzip FASTA: output created on failure")
+
+        # corrupt gzip GTF fails closed too
+        (sb.repo / "refs" / "corrupt.gtf.gz").write_bytes(b"\x1f\x8b\x08\x00truncated")
+        p = sb.run("--arg", "gtf=refs/corrupt.gtf.gz",
+                   "--arg", "gtf_prepared=refs/corrupt.gtf",
+                   "-t", "gunzip_gtf", j=1, expect=1)
+        check("ERROR: gzip GTF input is truncated or corrupt" in (p.stdout + p.stderr),
+              "corrupt gzip GTF: expected gzip -t failure diagnostic")
+        check(not (sb.repo / "refs" / "corrupt.gtf").exists(),
+              "corrupt gzip GTF: output created on failure")
+
+        # zero matching GTF lines -> nonzero, no empty output, fixed logging
+        fa = sb.repo / "refs" / "nomatch.fa"
+        gtf = sb.repo / "refs" / "nomatch.gtf"
+        fa.write_text(">chr2\nACGTACGT\n")
+        gtf.write_text('chr1\ttest\texon\t1\t4\t.\t+\t.\tgene_id "g1";\n')
+        zero_out = sb.repo / "refs" / "zero.gtf"
+        p = sb.run("--arg", "fasta_prepared=refs/nomatch.fa",
+                   "--arg", "gtf_prepared=refs/nomatch.gtf",
+                   "--arg", "gtf_filtered=refs/zero.gtf",
+                   "--arg", "fasta_gz=false", "--arg", "gtf_gz=false",
+                   "-t", "gtf_gene_filter", j=1, expect=1)
+        out = p.stdout + p.stderr
+        check("no GTF feature lines matched" in out,
+              "zero-match GTF filter: expected fail-closed diagnostic: %s" % out[-600:])
+        check(not zero_out.exists(), "zero-match GTF filter: empty output created")
+        check("GTF sequences: chr1" in out and "1, c, h, r" not in out,
+              "GTF filter logging still corrupt (expected sorted 'chr1'): %s" % out[-600:])
+
+        # empty GTF input fails closed in filter and source fix
+        (sb.repo / "refs" / "empty.gtf").write_text("")
+        p = sb.run("--arg", "fasta_prepared=refs/nomatch.fa",
+                   "--arg", "gtf_prepared=refs/empty.gtf",
+                   "--arg", "gtf_filtered=refs/empty_out.gtf",
+                   "--arg", "fasta_gz=false", "--arg", "gtf_gz=false",
+                   "-t", "gtf_gene_filter", j=1, expect=1)
+        check("empty" in (p.stdout + p.stderr).lower(),
+              "empty input GTF filter: expected fail-closed diagnostic")
+        check(not (sb.repo / "refs" / "empty_out.gtf").exists(),
+              "empty input GTF filter: output created")
+    finally:
+        sb.cleanup()
+
+
+def test_spaced_and_metachar_paths():
+    sb = Sandbox("spaced-paths")
+    try:
+        weird = sb.repo / "refs" / "space (v1)'q"
+        weird.mkdir(parents=True)
+        fa_gz = weird / "ref data.fa.gz"
+        gtf_gz = weird / "ref data.gtf.gz"
+        shutil.copy(sb.repo / "refs" / "refdata.fa.gz", fa_gz)
+        shutil.copy(sb.repo / "refs" / "refdata.gtf.gz", gtf_gz)
+        fa = weird / "ref data.fa"
+        gtf = weird / "ref data.gtf"
+        filt = weird / "genes filtered.gtf"
+        fixed = weird / "genes fixed.gtf"
+        args = ["--arg", "fasta=refs/space (v1)'q/ref data.fa.gz",
+                "--arg", "gtf=refs/space (v1)'q/ref data.gtf.gz",
+                "--arg", "fasta_prepared=refs/space (v1)'q/ref data.fa",
+                "--arg", "gtf_prepared=refs/space (v1)'q/ref data.gtf",
+                "--arg", "gtf_filtered=refs/space (v1)'q/genes filtered.gtf",
+                "--arg", "gtf_source_fixed=refs/space (v1)'q/genes fixed.gtf"]
+        p = sb.run(*args, "-t", "gunzip_fasta", j=1)
+        check(p.returncode == 0, "spaced path: command failed: %s" % (p.stdout + p.stderr)[-600:])
+        if p.returncode == 0:
+            check(fa.is_file() and fa.stat().st_size > 1000,
+                  "spaced path: gunzip_fasta output missing/small")
+        p = sb.run(*args, "-t", "gunzip_gtf", j=1)
+        check(p.returncode == 0, "spaced path: command failed: %s" % (p.stdout + p.stderr)[-600:])
+        if p.returncode == 0:
+            check(gtf.is_file() and gtf.stat().st_size > 100,
+                  "spaced path: gunzip_gtf output missing/small")
+        p = sb.run(*args, "-t", "gtf_gene_filter", j=1)
+        check(p.returncode == 0, "spaced path: command failed: %s" % (p.stdout + p.stderr)[-600:])
+        if p.returncode == 0:
+            check(filt.is_file() and filt.read_text().count("\n") == 12,
+                  "spaced path: filtered GTF output wrong")
+        p = sb.run(*args, "--arg", "gtf_source_fix=true",
+                   "-t", "gtf_source_fix", j=1)
+        check(p.returncode == 0, "spaced path: command failed: %s" % (p.stdout + p.stderr)[-600:])
+        if p.returncode == 0:
+            check(fixed.is_file() and fixed.stat().st_size > 100,
+                  "spaced path: source-fixed GTF output missing")
+
+        # simpleaf index + quant with spaced/apostrophe input paths
+        p = sb.run(*args, "-t", "simpleaf_index", j=1)
+        check(p.returncode == 0, "spaced path: command failed: %s" % (p.stdout + p.stderr)[-600:])
+        if p.returncode == 0:
+            idx = sb.calls("simpleaf", sub="index")
+            check(len(idx) == 1 and "mode=genome" in idx[0]["extra"],
+                  "spaced path: simpleaf_index not called correctly")
+        pre = weird / "simpleaf index"
+        (pre / "index").mkdir(parents=True)
+        (pre / "index" / "piscem_idx.ectab").write_text("x\n")
+        (pre / "ref").mkdir(parents=True)
+        (pre / "ref" / "t2g_3col.tsv").write_text("gene1\tgene1\tgene1\n")
+        p = sb.run(*args,
+                   "--arg", "simpleaf_index=refs/space (v1)'q/simpleaf index",
+                   "--arg", "skip_qcatch=true", "--arg", "skip_cellbender=true",
+                   "--arg", "skip_fastqc=true", "--arg", "skip_multiqc=true",
+                   "-t", "simpleaf_quant", samples="first:1", j=1)
+        check(p.returncode == 0, "spaced path: command failed: %s" % (p.stdout + p.stderr)[-600:])
+        if p.returncode == 0:
+            check(sb.out("simpleaf", "S1", "simpleaf_quant", "af_quant", "alevin",
+                         "quants.h5ad").is_file(),
+                  "spaced path: simpleaf_quant output missing")
+
+        # STAR align with spaced GTF and spaced prebuilt index
+        star_idx = weird / "star index"
+        star_idx.mkdir()
+        (star_idx / "Genome").write_text("STUB_GENOME\n")
+        p = sb.run("--arg", "aligner=star", "--arg", "protocol=10XV2",
+                   "--arg", "star_index=refs/space (v1)'q/star index",
+                   "--arg", "gtf_filtered=refs/space (v1)'q/genes filtered.gtf",
+                   "--arg", "skip_cellbender=true", "--arg", "skip_fastqc=true",
+                   "--arg", "skip_multiqc=true", "-t", "star_align",
+                   samples="first:1", j=1)
+        check(p.returncode == 0, "spaced path: command failed: %s" % (p.stdout + p.stderr)[-600:])
+        if p.returncode == 0:
+            al = [c for c in sb.calls("STAR") if "sub=align" in c["extra"]]
+            gtf_arg = flag_value(al[0]["args"], "--sjdbGTFfile") if al else None
+            check(len(al) == 1 and gtf_arg is not None
+                  and "space (v1)'q/genes filtered.gtf" in gtf_arg,
+                  "spaced path: STAR --sjdbGTFfile token wrong: %r" %
+                  [c["args"] for c in al])
+
+        # kallisto count with spaced index/t2g paths
+        k = weird / "kallisto idx"
+        k.write_text("STUB_KALLISTO_INDEX\n")
+        t2g = weird / "t2g map.txt"
+        t2g.write_text("tx1\tgene1\tgene1\n")
+        p = sb.run("--arg", "aligner=kallisto", "--arg", "protocol=10XV2",
+                   "--arg", "kallisto_index=refs/space (v1)'q/kallisto idx",
+                   "--arg", "txp2gene=refs/space (v1)'q/t2g map.txt",
+                   "--arg", "skip_cellbender=true", "--arg", "skip_fastqc=true",
+                   "--arg", "skip_multiqc=true", "-t", "kallistobustools_count",
+                   samples="first:1", j=1)
+        check(p.returncode == 0, "spaced path: command failed: %s" % (p.stdout + p.stderr)[-600:])
+        if p.returncode == 0:
+            kc = sb.calls("kb", sub="count")
+            check(len(kc) == 1, "spaced path: kallisto count not called")
+
+        # concat with spaced/apostrophe samplesheet path
+        sheet = sb.repo / "test" / "fixtures" / "sample sheet's.csv"
+        sheet.write_text("sample,fastq_1,fastq_2,protocol,expected_cells\n"
+                         "S1,a,b,10xV2,500\nS2,c,d,10xV2,500\n")
+        for s in ("S1", "S2"):
+            d = sb.repo / "results" / "simpleaf" / "mtx_conversions" / s
+            d.mkdir(parents=True)
+            (d / ("%s_raw_matrix.h5ad" % s)).write_text("stub h5ad\n")
+        p = sb.run("--arg", "samplesheet=test/fixtures/sample sheet's.csv",
+                   "--arg", "skip_cellbender=true", "--arg", "skip_fastqc=true",
+                   "--arg", "skip_multiqc=true", "-t", "concat_h5ad_raw",
+                   samples="S1,S2", j=1)
+        check(p.returncode == 0, "spaced path: command failed: %s" % (p.stdout + p.stderr)[-600:])
+        if p.returncode == 0:
+            cc = [c for c in sb.calls("python3")
+                  if "script=concat_h5ad.py" in c["extra"]]
+            check(len(cc) == 1 and "input_type=raw" in cc[0]["extra"],
+                  "spaced path: concat_h5ad_raw not called correctly")
+    finally:
+        sb.cleanup()
+
+
+def test_malicious_reference_paths():
+    sb = Sandbox("malicious-ref-paths")
+    try:
+        refs = sb.repo / "refs"
+        (refs / "refdata.fa").write_text(">chr1\nACGTACGT\n")
+        gtf = 'chr1\ttest\tgene\t1\t4\t.\t+\t.\tgene_id "g1";\n'
+        (refs / "refdata_genes.gtf").write_text(gtf)
+        (refs / "cellrangerarc.filtered.gtf").write_text(gtf)
+        (refs / "keep").mkdir()
+        keep_marker = refs / "keep" / "marker.txt"
+        keep_marker.write_text("safe\n")
+
+        def marker_preserved(marker, content="safe\n"):
+            if marker.is_file() and marker.read_text() == content:
+                return True
+            # oxo-flow may move aside the declared output of a failed rule to
+            # <path>.oxo-failed; accept that (not a deletion) too.
+            for cand in sb.dir.rglob(marker.name):
+                if cand.is_file() and cand.read_text() == content:
+                    return True
+            return False
+
+        # (tool, config key, bad path template, marker dir template or None)
+        cases = [
+            ("cellranger", "transcriptome", "/", None),
+            ("cellranger", "transcriptome", "../protected_{i}", "protected_{i}"),
+            ("cellranger", "transcriptome", "refs/../protected_{i}", "protected_{i}"),
+            ("cellranger", "transcriptome", "refs/keep/../../protected_{i}", "protected_{i}"),
+            ("cellranger", "transcriptome", str(sb.dir / "protected_{i}"), "protected_{i}"),
+            ("cellrangerarc", "cellrangerarc_reference", "/", None),
+            ("cellrangerarc", "cellrangerarc_reference", "../protected_{i}", "protected_{i}"),
+            ("cellrangerarc", "cellrangerarc_reference", "refs/../protected_{i}", "protected_{i}"),
+            ("cellrangerarc", "cellrangerarc_reference", "refs/keep/../../protected_{i}", "protected_{i}"),
+            ("cellrangerarc", "cellrangerarc_reference", str(sb.dir / "protected_{i}"), "protected_{i}"),
+        ]
+        for idx, (tool, key, tmpl, marker_tmpl) in enumerate(cases):
+            bad = tmpl.format(i=idx)
+            marker = None
+            if marker_tmpl:
+                pdir = sb.dir / marker_tmpl.format(i=idx)
+                pdir.mkdir(parents=True, exist_ok=True)
+                marker = pdir / "do-not-delete.txt"
+                marker.write_text("safe\n")
+            if tool == "cellranger":
+                extra = ["--arg", "aligner=cellranger",
+                         "--arg", "gtf_mkgtf=refs/refdata_genes.gtf",
+                         "--arg", key + "=" + bad, "-t", "cellranger_mkref"]
+            else:
+                extra = ["--arg", "aligner=cellrangerarc", "--arg", "protocol=auto",
+                         "--arg", key + "=" + bad, "-t", "cellrangerarc_mkref"]
+            p = sb.run(*extra, "--arg", "skip_cellbender=true",
+                       "--arg", "skip_fastqc=true", "--arg", "skip_multiqc=true",
+                       j=1, expect=1)
+            if marker is not None:
+                check(marker_preserved(marker),
+                      "%s malicious path %r deleted/damaged protected marker" % (tool, bad))
+            if bad != "/":
+                out = p.stdout + p.stderr
+                check(any(s in out for s in ("unsafe reference output path", "outside the dedicated output root",
+                                             "must be a dedicated path under refs", "TMPDIR")),
+                      "%s malicious path %r: no safety diagnostic: %s" % (tool, bad, out[-500:]))
+        check(keep_marker.is_file() and keep_marker.read_text() == "safe\n",
+              "malicious reference paths damaged refs/keep")
+
+        # valid non-default paths under refs/ still work
+        p = sb.run("--arg", "aligner=cellranger",
+                   "--arg", "transcriptome=refs/custom_cr_ref",
+                   "--arg", "gtf_mkgtf=refs/refdata_genes.gtf",
+                   "--arg", "skip_cellbender=true", "--arg", "skip_fastqc=true",
+                   "--arg", "skip_multiqc=true", "-t", "cellranger_mkref", j=1)
+        if p.returncode == 0:
+            check((refs / "custom_cr_ref" / "fasta" / "genome.fa").is_file(),
+                  "cellranger_mkref valid custom refs/ path did not publish")
+        p = sb.run("--arg", "aligner=cellrangerarc", "--arg", "protocol=auto",
+                   "--arg", "cellrangerarc_reference=refs/custom_arc_ref",
+                   "--arg", "skip_cellbender=true", "--arg", "skip_fastqc=true",
+                   "--arg", "skip_multiqc=true", "-t", "cellrangerarc_mkref", j=1)
+        if p.returncode == 0:
+            check((refs / "custom_arc_ref" / "reference.json").is_file(),
+                  "cellrangerarc_mkref valid custom refs/ path did not publish")
+    finally:
+        sb.cleanup()
+
+
 def test_dryrun_branch_matrix():
     sb = Sandbox("dry-run-matrix")
     try:
@@ -1862,6 +2147,9 @@ TESTS = [
     test_proprietary_boundary,
     test_cellranger_prebuilt_vdj,
     test_cellbender_fail_closed,
+    test_reference_prep_fail_closed,
+    test_spaced_and_metachar_paths,
+    test_malicious_reference_paths,
     test_dryrun_branch_matrix,
 ]
 
