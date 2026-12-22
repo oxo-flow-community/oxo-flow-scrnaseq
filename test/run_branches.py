@@ -2279,16 +2279,21 @@ def test_arc_staged_publish_rollback():
         (built / ".oxo-flow-built-reference").write_text("built\n")
         real_mv = shutil.which("mv")
         shim = sb.bin / "mv"
+        # Every mv the rule issues is exactly `mv -- SRC DST`, so the SRC/DST
+        # pair is the last two arguments. The injection fires only for the
+        # staged-publish rename (SRC = .cellrangerarc_mkref-stage.*,
+        # DST = refs/built_arc); displacement (`mv -- DEST DEST.oxo-old.N`)
+        # and rollback (`mv -- DEST.oxo-old.N DEST`) pass through to real mv.
         shim.write_text(
             "#!/bin/sh\n"
-            'prev=""\n'
-            'src=""; dst=""\n'
+            'a_prev=""\n'
+            'a_last=""\n'
             'for a in "$@"; do\n'
-            '    if [ "$prev" = "--" ]; then\n'
-            '        if [ -z "$src" ]; then src="$a"; else dst="$a"; fi\n'
-            "    fi\n"
-            '    prev="$a"\n'
+            '    a_prev="$a_last"\n'
+            '    a_last="$a"\n'
             "done\n"
+            'src="$a_prev"\n'
+            'dst="$a_last"\n'
             'case "$dst" in\n'
             "    *refs/built_arc)\n"
             '        case "$src" in\n'
@@ -2301,17 +2306,26 @@ def test_arc_staged_publish_rollback():
             "esac\n"
             'exec "%s" "$@"\n' % real_mv)
         shim.chmod(0o755)
+
+        def _read(path, missing="<missing>"):
+            try:
+                return path.read_text()
+            except OSError:
+                return missing
+
         p = sb.run("--arg", "aligner=cellrangerarc", "--arg", "protocol=auto",
                    "--arg", "cellrangerarc_reference=refs/built_arc",
                    "--arg", "skip_fastqc=true", "--arg", "skip_multiqc=true",
                    "--arg", "skip_cellbender=true",
                    "-t", "cellrangerarc_mkref", j=1, expect=1)
         out = p.stdout + p.stderr
+        check("injected staged-publish failure" in out,
+              "arc staged rollback: mv interposer did not intercept the staged publish: %s" % out[-500:])
         check("failed to publish new reference" in out,
               "arc staged rollback: missing publish-failure diagnostic: %s" % out[-500:])
-        check((built / "reference.json").read_text() == '{"old": true}\n',
+        check(_read(built / "reference.json") == '{"old": true}\n',
               "arc staged rollback: old reference content not restored")
-        check((built / "fasta" / "old.fa").read_text() == "old\n",
+        check(_read(built / "fasta" / "old.fa") == "old\n",
               "arc staged rollback: old reference files lost")
         check((built / ".oxo-flow-built-reference").is_file(),
               "arc staged rollback: built marker lost on rollback")
