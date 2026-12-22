@@ -2097,7 +2097,14 @@ def test_dryrun_branch_matrix():
               and plan_has(pt, "cellranger_mkref", "skip"),
               "dry cr multi prebuilt GEX+VDJ: mkgtf/mkvdjref/mkref gating wrong")
 
-        # cellrangerarc prebuilt reference branch
+        # cellrangerarc prebuilt reference branch: requires the explicit
+        # build_cellranger_index=false gate; the default still plans builders.
+        pt = plan("--arg", "aligner=cellrangerarc", "--arg",
+                  "cellrangerarc_reference=refs/prebuilt_arc",
+                  "--arg", "protocol=auto")
+        check(plan_has(pt, "cellrangerarc_mkgtf", "run")
+              and plan_has(pt, "cellrangerarc_mkref", "run"),
+              "dry arc default: builders should still be planned without build_cellranger_index=false")
         pt = plan("--arg", "aligner=cellrangerarc", "--arg", "build_cellranger_index=false",
                   "--arg", "cellrangerarc_reference=refs/prebuilt_arc",
                   "--arg", "protocol=auto")
@@ -2191,6 +2198,69 @@ def test_dryrun_branch_matrix():
         sb.cleanup()
 
 
+def test_arc_prebuilt_reference_guard():
+    sb = Sandbox("cr-arc-prebuilt-guard")
+    try:
+        refs = sb.repo / "refs"
+        (refs / "refdata.fa").write_text(">chr1\nACGTACGT\n")
+        gtf = 'chr1\ttest\tgene\t1\t4\t.\t+\t.\tgene_id "g1";\n'
+        (refs / "refdata_genes.gtf").write_text(gtf)
+        (refs / "cellrangerarc.filtered.gtf").write_text(gtf)
+        pre = refs / "prebuilt_arc"
+        pre.mkdir()
+        (pre / "reference.json").write_text('{"prebuilt": true}\n')
+        sentinel = pre / "DO_NOT_DELETE.txt"
+        sentinel.write_text("prebuilt-sentinel\n")
+
+        # Prebuilt directory has no workflow marker: mkref must reuse it as-is
+        # without invoking cellranger-arc mkref or deleting/overwriting files.
+        p = sb.run("--arg", "aligner=cellrangerarc", "--arg", "protocol=auto",
+                   "--arg", "cellrangerarc_reference=refs/prebuilt_arc",
+                   "--arg", "skip_fastqc=true", "--arg", "skip_multiqc=true",
+                   "--arg", "skip_cellbender=true",
+                   "-t", "cellrangerarc_mkref", j=1, expect=0)
+        out = p.stdout + p.stderr
+        check("reusing it as a prebuilt reference" in out,
+              "arc prebuilt reuse: missing reuse diagnostic: %s" % out[-500:])
+        check(sentinel.is_file() and sentinel.read_text() == "prebuilt-sentinel\n"
+              and (pre / "reference.json").read_text() == '{"prebuilt": true}\n',
+              "arc prebuilt reuse: modified/deleted prebuilt reference")
+        check(not (pre / ".oxo-flow-built-reference").exists(),
+              "arc prebuilt reuse: prebuilt directory was marked as workflow-built")
+        check(len([c for c in sb.calls("cellranger-arc") if "sub=mkref" in c["extra"]]) == 0,
+              "arc prebuilt reuse: cellranger-arc mkref was invoked for unmarked reference")
+
+        # A workflow-built reference (marker present) is safely replaced on
+        # rerun: new content published, old content removed, no leftovers.
+        built = refs / "built_arc"
+        (built / "fasta").mkdir(parents=True)
+        (built / "fasta" / "old.fa").write_text("old\n")
+        (built / "reference.json").write_text('{"old": true}\n')
+        (built / ".oxo-flow-built-reference").write_text("built\n")
+        sb.clear_calls()
+        p = sb.run("--arg", "aligner=cellrangerarc", "--arg", "protocol=auto",
+                   "--arg", "cellrangerarc_reference=refs/built_arc",
+                   "--arg", "skip_fastqc=true", "--arg", "skip_multiqc=true",
+                   "--arg", "skip_cellbender=true",
+                   "-t", "cellrangerarc_mkref", j=1, expect=0)
+        if p.returncode == 0:
+            mkr = [c for c in sb.calls("cellranger-arc") if "sub=mkref" in c["extra"]]
+            check(len(mkr) == 1 and "genome=built_arc" in mkr[0]["extra"],
+                  "arc built-rerun: mkref not called with built_arc: %r" %
+                  [c["extra"] for c in mkr])
+            check('"stub":"arc"' in (built / "reference.json").read_text(),
+                  "arc built-rerun: new reference not published")
+            check((built / ".oxo-flow-built-reference").is_file(),
+                  "arc built-rerun: marker missing after replacement")
+            check(not (built / "fasta" / "old.fa").exists(),
+                  "arc built-rerun: stale old reference content survived")
+            check(not any(q.name.startswith("built_arc.oxo-old")
+                          for q in refs.iterdir()),
+                  "arc built-rerun: move-aside backup directory leaked")
+    finally:
+        sb.cleanup()
+
+
 TESTS = [
     test_default_simpleaf,
     test_scratch_concurrency,
@@ -2205,6 +2275,7 @@ TESTS = [
     test_spaced_and_metachar_paths,
     test_malicious_reference_paths,
     test_dryrun_branch_matrix,
+    test_arc_prebuilt_reference_guard,
 ]
 
 

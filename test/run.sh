@@ -10,9 +10,20 @@ PYTHON=${PYTHON:-python3}
 # local run would flip freshness checks. CI clones are clean; start clean,
 # backing up any pre-existing user outputs and restoring them on exit.
 source test/lib_preserve.sh
+ARC_PREBUILT_DIR=""
 cleanup_on_exit() {
     local rc=$?
-    restore_outputs || true
+    local restore_rc=0
+    if [ -n "$ARC_PREBUILT_DIR" ]; then
+        rmdir -- "$ARC_PREBUILT_DIR" 2>/dev/null || true
+    fi
+    restore_outputs || restore_rc=$?
+    if [ "$restore_rc" -ne 0 ]; then
+        echo "ERROR: failed to restore preserved outputs (restore rc=$restore_rc); backup retained" >&2
+        if [ "$rc" -eq 0 ]; then
+            rc=$restore_rc
+        fi
+    fi
     exit "$rc"
 }
 trap cleanup_on_exit EXIT
@@ -83,6 +94,23 @@ grep -Eq '^  [0-9]+\. simpleaf_index  \[skip:' /tmp/oxo-dryrun-sa-$$.txt \
 grep -Eq '^  [0-9]+\. simpleaf_quant_cohort_S1  \[run:' /tmp/oxo-dryrun-sa-$$.txt \
     || { echo "simpleaf_quant not scheduled with prebuilt index"; exit 1; }
 rm -f /tmp/oxo-dryrun-sa-$$.txt
+
+echo "==> dry-run cellrangerarc prebuilt reference (requires build_cellranger_index=false)"
+ARC_PREBUILT_DIR="refs/oxo-dryrun-prebuilt-arc-$$"
+mkdir -p "$ARC_PREBUILT_DIR"
+"$OXO" dry-run main.oxoflow --samples first:1 --arg aligner=cellrangerarc \
+    --arg protocol=auto --arg build_cellranger_index=false \
+    --arg cellrangerarc_reference="$ARC_PREBUILT_DIR" \
+    > /tmp/oxo-dryrun-arc-$$.txt 2>&1
+grep -Eq '^  [0-9]+\. cellrangerarc_mkgtf  \[skip:' /tmp/oxo-dryrun-arc-$$.txt \
+    || { echo "cellrangerarc_mkgtf not skipped for prebuilt reference"; exit 1; }
+grep -Eq '^  [0-9]+\. cellrangerarc_mkref  \[skip:' /tmp/oxo-dryrun-arc-$$.txt \
+    || { echo "cellrangerarc_mkref not skipped for prebuilt reference"; exit 1; }
+grep -Eq '^  [0-9]+\. cellrangerarc_count_cohort_S1  \[run:' /tmp/oxo-dryrun-arc-$$.txt \
+    || { echo "cellrangerarc_count not scheduled with prebuilt reference"; exit 1; }
+rmdir -- "$ARC_PREBUILT_DIR"
+ARC_PREBUILT_DIR=""
+rm -f /tmp/oxo-dryrun-arc-$$.txt
 
 echo "==> debug: expanded commands contain no literal {wildcards}"
 "$OXO" debug main.oxoflow > /tmp/oxo-debug-$$.txt 2>&1

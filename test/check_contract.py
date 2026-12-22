@@ -310,6 +310,12 @@ check('GENOME_NAME="${DEST##*/}"' in arc_mkref
       "cellrangerarc_mkref genome/safe-path guard wrong")
 check("basename" in readme,
       "README does not document plain-name cellrangerarc mkref genome")
+check(".oxo-flow-built-reference" in arc_mkref
+      and "reusing it as a prebuilt reference" in arc_mkref
+      and "refusing to overwrite existing cellrangerarc_reference" in arc_mkref
+      and "OLD_DEST=" in arc_mkref
+      and 'rm -rf "$DEST"' not in arc_mkref,
+      "cellrangerarc_mkref lacks prebuilt-reference reuse/safe replacement")
 vdj_shell = by_name["cellranger_mkvdjref"]["shell"]
 check('GENOME_NAME="cellranger_vdj_reference"' in vdj_shell
       and '--genome="$GENOME_NAME"' in vdj_shell
@@ -378,8 +384,9 @@ check("safe_ref_path.py" in mkr_shell and '"$TRANS_DEST"' in mkr_shell
       "cellranger_mkref deletes an unvalidated config.transcriptome path")
 check("{config.transcriptome}" not in mkr_shell.split("rm -rf", 1)[1].splitlines()[0],
       "cellranger_mkref rm -rf line still interpolates raw config.transcriptome")
-check("SAFE_REF_HELPER" in arc_mkref and 'rm -rf "$DEST"' in arc_mkref,
-      "cellrangerarc_mkref does not guard DEST with safe_ref_path")
+check("SAFE_REF_HELPER" in arc_mkref and ".oxo-flow-built-reference" in arc_mkref
+      and 'rm -rf "$DEST"' not in arc_mkref,
+      "cellrangerarc_mkref does not safely guard/reuse DEST")
 fastqc_shell = by_name["fastqc"]["shell"]
 check("{memory}" not in fastqc_shell and "{threads}" not in fastqc_shell
       and "{effective_memory_mb}" in fastqc_shell and "{effective_threads}" in fastqc_shell,
@@ -434,6 +441,58 @@ for name, rule in by_name.items():
             continue
         if re.search(r"^\s*\[[^\n]*\]\s*&&\s*(\{|[A-Za-z_]+=)", s):
             check(False, "%s: bare '[...] && ...' exits under set -e: %s" % (name, s[:100]))
+
+# Usability/readability + safety guards (PR #23 review).
+wf_source = read("main.oxoflow")
+readme_flat = " ".join(readme.split())
+out_rows = [ln for ln in readme.splitlines() if ln.startswith("| `out_dir` |")]
+check(len(out_rows) == 1 and ("ignored" in out_rows[0].lower()
+                              or "not ported" in out_rows[0].lower()),
+      "README out_dir config row must mark the key ignored/not ported")
+check("--arg out_dir=" not in readme,
+      "README recipe still passes unwired out_dir")
+check("NOT wired" in wf_source and "no-op" in wf_source,
+      "main.oxoflow out_dir key must be documented as not wired/no-op")
+check("samplesheet column is CONCAT_H5AD metadata only" in wf_source
+      and "global --expect-cells" in wf_source,
+      "main.oxoflow expected_cells comment contradicts README/metadata")
+check("build_cellranger_index=false` + `cellrangerarc_reference=<prebuilt dir>`" in readme_flat
+      and "does **not** skip the builder rules" in readme_flat
+      and "reuses an existing unmarked reference directory" in readme_flat,
+      "README cellrangerarc prebuilt-reference requirements are inaccurate")
+check("build_cellranger_index=false" in readme_flat
+      and "cellrangerarc_reference" in readme_flat,
+      "README omits cellrangerarc prebuilt flag")
+check("default-on" in readme_flat.lower()
+      and "default-on" in meta.get("description", "").lower(),
+      "Seurat/SingleCellExperiment export wording must say default-on")
+check("### Outputs and QC" in readme
+      and "results/multiqc/multiqc_report.html" in readme
+      and "`refs/`" in readme and "`logs/`" in readme,
+      "README missing consolidated Outputs and QC map")
+check("`[--ref-seq <transcript_fasta> | --fasta" not in readme
+      and "[--ref-seq <transcript_fasta> or --fasta" in readme,
+      "README SIMPLEAF_INDEX table row still contains a raw pipe")
+test_section = readme[readme.index("## Test"):]
+check("test/preserve_outputs_test.sh" in test_section
+      and test_section.index("test/preserve_outputs_test.sh")
+      < test_section.index("test/check_contract.py"),
+      "README test section must list the preservation test first")
+run_sh = read("test/run.sh")
+check("restore_outputs || true" not in run_sh and "restore_rc" in run_sh,
+      "test/run.sh masks restore failures or lacks nonzero propagation")
+lib_src = read("test/lib_preserve.sh")
+check('[ "${#OXO_PRESERVE_PATHS[@]}" -eq 0 ]' in lib_src
+      and ".oxo-restore." in lib_src,
+      "test/lib_preserve.sh lacks bash-3.2 empty-array guard / staged restore")
+check("optional export to Seurat" not in readme
+      and "optionally export Seurat/SingleCellExperiment" not in meta.get("description", ""),
+      "README/metadata still describe Seurat export as optional")
+preserve_test = read("test/preserve_outputs_test.sh")
+check("bash test/run.sh" in preserve_test
+      and "sub/results" in preserve_test
+      and "injected restore mktemp failure" in preserve_test,
+      "preservation tests must cover nested paths and actual run.sh restore-failure injection")
 
 if errors:
     for e in errors:
