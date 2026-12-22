@@ -316,6 +316,10 @@ check(".oxo-flow-built-reference" in arc_mkref
       and "OLD_DEST=" in arc_mkref
       and 'rm -rf "$DEST"' not in arc_mkref,
       "cellrangerarc_mkref lacks prebuilt-reference reuse/safe replacement")
+check("cellrangerarc_mkref-stage" in arc_mkref
+      and 'mv -- "$WORK/$GENOME_NAME" "$DEST"' not in arc_mkref
+      and "is not marked as workflow-built" in arc_mkref,
+      "cellrangerarc_mkref publishes TMPDIR scratch directly or skips the publish-time built-marker re-check")
 vdj_shell = by_name["cellranger_mkvdjref"]["shell"]
 check('GENOME_NAME="cellranger_vdj_reference"' in vdj_shell
       and '--genome="$GENOME_NAME"' in vdj_shell
@@ -463,6 +467,11 @@ check("build_cellranger_index=false` + `cellrangerarc_reference=<prebuilt dir>`"
 check("build_cellranger_index=false" in readme_flat
       and "cellrangerarc_reference" in readme_flat,
       "README omits cellrangerarc prebuilt flag")
+check("<sample>.Solo.out/" in readme and "STARsolo `Solo.out/`" not in readme,
+      "README star_align outputs row must name <sample>.Solo.out/ per sample")
+check("`--expect-cells` (simpleaf, Cell Ranger and cellranger-arc)" in readme
+      and "--soloCellFilter" in readme,
+      "README expected_cells row must list cellrangerarc among --expect-cells consumers")
 check("default-on" in readme_flat.lower()
       and "default-on" in meta.get("description", "").lower(),
       "Seurat/SingleCellExperiment export wording must say default-on")

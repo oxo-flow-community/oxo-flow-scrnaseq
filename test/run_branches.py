@@ -14,6 +14,7 @@ GTF filter, gawk-based rewrites and inline methods renderer execute for real.
 import gzip
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -2261,6 +2262,197 @@ def test_arc_prebuilt_reference_guard():
         sb.cleanup()
 
 
+def test_arc_staged_publish_rollback():
+    """cellrangerarc_mkref must stage the new reference beside DEST (same
+    filesystem, atomic rename) and fail closed when the final publish rename
+    fails. The engine invalidates failed rules' declared outputs (a
+    pre-existing output moves to <name>.oxo-failed and is never left live for
+    the freshness gate), so the engine-level phase asserts the pre-attempt
+    reference stays recoverable intact; the byte-for-byte rollback of the
+    displaced reference is proven separately by executing the exact publish
+    block extracted from main.oxoflow in an engine-free harness with the same
+    mv interposer."""
+    sb = Sandbox("cr-arc-staged-publish")
+    try:
+        refs = sb.repo / "refs"
+        (refs / "refdata.fa").write_text(">chr1\nACGTACGT\n")
+        gtf = 'chr1\ttest\tgene\t1\t4\t.\t+\t.\tgene_id "g1";\n'
+        (refs / "refdata_genes.gtf").write_text(gtf)
+        (refs / "cellrangerarc.filtered.gtf").write_text(gtf)
+        built = refs / "built_arc"
+        (built / "fasta").mkdir(parents=True)
+        (built / "fasta" / "old.fa").write_text("old\n")
+        (built / "reference.json").write_text('{"old": true}\n')
+        (built / ".oxo-flow-built-reference").write_text("built\n")
+        real_mv = shutil.which("mv")
+        shim = sb.bin / "mv"
+        # Every mv the rule issues is exactly `mv -- SRC DST`, so the SRC/DST
+        # pair is the last two arguments. The injection fires only for the
+        # staged-publish rename (SRC = .cellrangerarc_mkref-stage.*,
+        # DST = refs/built_arc); displacement (`mv -- DEST DEST.oxo-old.N`)
+        # and rollback (`mv -- DEST.oxo-old.N DEST`) pass through to real mv.
+        shim.write_text(
+            "#!/bin/sh\n"
+            'a_prev=""\n'
+            'a_last=""\n'
+            'for a in "$@"; do\n'
+            '    a_prev="$a_last"\n'
+            '    a_last="$a"\n'
+            "done\n"
+            'src="$a_prev"\n'
+            'dst="$a_last"\n'
+            'case "$dst" in\n'
+            "    *refs/built_arc|*refs/rollback_arc)\n"
+            '        case "$src" in\n'
+            "            *.cellrangerarc_mkref-stage.*)\n"
+            '                echo "injected staged-publish failure" >&2\n'
+            "                exit 1\n"
+            "                ;;\n"
+            "        esac\n"
+            "        ;;\n"
+            "esac\n"
+            'exec "%s" "$@"\n' % real_mv)
+        shim.chmod(0o755)
+
+        def _read(path, missing="<missing>"):
+            try:
+                return path.read_text()
+            except OSError:
+                return missing
+
+        p = sb.run("--arg", "aligner=cellrangerarc", "--arg", "protocol=auto",
+                   "--arg", "cellrangerarc_reference=refs/built_arc",
+                   "--arg", "skip_fastqc=true", "--arg", "skip_multiqc=true",
+                   "--arg", "skip_cellbender=true",
+                   "-t", "cellrangerarc_mkref", j=1, expect=1)
+        out = p.stdout + p.stderr
+        check("injected staged-publish failure" in out,
+              "arc staged rollback: mv interposer did not intercept the staged publish: %s" % out[-500:])
+        check("failed to publish new reference" in out,
+              "arc staged rollback: missing publish-failure diagnostic: %s" % out[-500:])
+        # The engine invalidates a failed rule's declared outputs (its
+        # output_invalidation contract): a pre-existing output is moved aside
+        # as <name>.oxo-failed and the live declared path is never left in a
+        # state the freshness gate could trust. The pre-attempt reference must
+        # therefore be recoverable intact — at the live path (older engines
+        # without invalidation) or in the engine's recoverable aside — never
+        # silently lost or half-replaced.
+        aside = refs / "built_arc.oxo-failed"
+
+        def _recovered():
+            for cand in (built, aside):
+                if (_read(cand / "reference.json") == '{"old": true}\n'
+                        and _read(cand / "fasta" / "old.fa") == "old\n"
+                        and (cand / ".oxo-flow-built-reference").is_file()):
+                    return cand
+            return None
+
+        check(_recovered() is not None,
+              "arc staged rollback: pre-attempt reference not recovered intact "
+              "(live=%r aside=%r): %s" % (
+                  sorted(q.name for q in refs.iterdir()),
+                  _read(built / "reference.json")[:80], out[-400:]))
+        check(not any(q.name.startswith("built_arc.oxo-old")
+                      for q in refs.iterdir()),
+              "arc staged rollback: move-aside backup leaked")
+        check(not any(q.name.startswith(".cellrangerarc_mkref-stage.")
+                      for q in refs.iterdir()),
+              "arc staged rollback: staging directory leaked")
+
+        # Engine-free proof of the publish-block rollback itself: execute the
+        # exact publish block extracted from main.oxoflow (single source of
+        # truth, no placeholders inside) with the interposer in place, and
+        # require the displaced reference to be restored byte-for-byte.
+        wf = (ROOT / "main.oxoflow").read_text()
+        try:
+            start = wf.index('mkdir -p "$(dirname "$DEST")"\n# Stage the freshly built')
+            end = wf.index('\nfi\nSTAGE=""', start) + len('\nfi\nSTAGE=""')
+        except ValueError:
+            check(False, "arc staged rollback: publish block markers missing from "
+                         "main.oxoflow; the publish block changed and the "
+                         "engine-free rollback harness must be updated with it")
+            return
+        publish_block = wf[start:end]
+        check("{" not in publish_block,
+              "arc staged rollback: publish block gained a placeholder; "
+              "the engine-free harness needs updating")
+        work = sb.dir / "harness-work"
+        (work / "rollback_arc").mkdir(parents=True)
+        (work / "rollback_arc" / "reference.json").write_text('{"new": true}\n')
+        (work / "rollback_arc" / ".oxo-flow-built-reference").write_text("built\n")
+        roll = refs / "rollback_arc"
+        (roll / "fasta").mkdir(parents=True)
+        (roll / "fasta" / "old.fa").write_text("old\n")
+        (roll / "reference.json").write_text('{"old": true}\n')
+        (roll / ".oxo-flow-built-reference").write_text("built\n")
+        harness = sb.dir / "publish_harness.sh"
+        harness.write_text(
+            "#!/usr/bin/env bash\n"
+            "set -euo pipefail\n"
+            "WORK=%s\n"
+            "GENOME_NAME=rollback_arc\n"
+            "DEST=%s\n"
+            "%s\n" % (shlex.quote(str(work)), shlex.quote(str(roll)), publish_block))
+        harness.chmod(0o755)
+
+        def run_harness():
+            return subprocess.run(["bash", str(harness)], cwd=sb.repo,
+                                  env=sb.env({"PATH": "%s:%s" % (sb.bin, os.environ.get("PATH", ""))}),
+                                  capture_output=True, text=True, timeout=120)
+
+        p = run_harness()
+        check(p.returncode != 0 and "injected staged-publish failure" in p.stderr,
+              "arc rollback harness: injected publish must fail closed (rc=%s)" % p.returncode)
+        check(_read(roll / "reference.json") == '{"old": true}\n'
+              and _read(roll / "fasta" / "old.fa") == "old\n"
+              and (roll / ".oxo-flow-built-reference").is_file(),
+              "arc rollback harness: displaced reference not restored byte-for-byte")
+        check(not any(q.name.startswith("rollback_arc.oxo-old")
+                      for q in refs.iterdir()),
+              "arc rollback harness: move-aside backup leaked")
+        check(not any(q.name.startswith(".cellrangerarc_mkref-stage.")
+                      for q in refs.iterdir()),
+              "arc rollback harness: staging directory leaked")
+
+        # Same harness without the interposer: the staged publish succeeds
+        # atomically even though the staged copy was made from a WORK scratch
+        # directory (same-fs rename at publish time).
+        shim.unlink()
+        p = run_harness()
+        check(p.returncode == 0 and "PUBLISH" not in p.stderr,
+              "arc rollback harness: clean staged publish failed (rc=%s): %s"
+              % (p.returncode, p.stderr[-300:]))
+        check(_read(roll / "reference.json") == '{"new": true}\n'
+              and (roll / ".oxo-flow-built-reference").is_file(),
+              "arc rollback harness: clean publish did not install the new reference")
+        check(not any(q.name.startswith("rollback_arc.oxo-old")
+                      for q in refs.iterdir()),
+              "arc rollback harness: move-aside backup leaked after clean publish")
+        check(not any(q.name.startswith(".cellrangerarc_mkref-stage.")
+                      for q in refs.iterdir()),
+              "arc rollback harness: staging directory leaked after clean publish")
+
+        # Without the injected failure the staged publish succeeds; the stage
+        # copy always sits beside DEST, so this holds even when TMPDIR scratch
+        # lives on a different filesystem (the previous direct mv from TMPDIR
+        # was a non-atomic cross-device copy+delete there).
+        p = sb.run("--arg", "aligner=cellrangerarc", "--arg", "protocol=auto",
+                   "--arg", "cellrangerarc_reference=refs/built_arc",
+                   "--arg", "skip_fastqc=true", "--arg", "skip_multiqc=true",
+                   "--arg", "skip_cellbender=true",
+                   "-t", "cellrangerarc_mkref", j=1, expect=0)
+        check('"stub":"arc"' in _read(built / "reference.json"),
+              "arc staged publish: new reference not published after rollback recovery")
+        check(not any(q.name.startswith(".cellrangerarc_mkref-stage.")
+                      for q in refs.iterdir()),
+              "arc staged publish: staging directory leaked")
+        check(not any(q.name.startswith("built_arc.oxo-old")
+                      for q in refs.iterdir()),
+              "arc staged publish: move-aside backup leaked")
+    finally:
+        sb.cleanup()
+
+
 TESTS = [
     test_default_simpleaf,
     test_scratch_concurrency,
@@ -2276,6 +2468,7 @@ TESTS = [
     test_malicious_reference_paths,
     test_dryrun_branch_matrix,
     test_arc_prebuilt_reference_guard,
+    test_arc_staged_publish_rollback,
 ]
 
 
