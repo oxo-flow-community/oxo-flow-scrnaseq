@@ -7,7 +7,18 @@ OXO=${OXO:-oxo-flow}
 PYTHON=${PYTHON:-python3}
 
 # The branch suite asserts plan/run states; stale results from a previous
-# local run would flip freshness checks. CI clones are clean; start clean.
+# local run would flip freshness checks. CI clones are clean; start clean,
+# backing up any pre-existing user outputs and restoring them on exit.
+source test/lib_preserve.sh
+cleanup_on_exit() {
+    local rc=$?
+    restore_outputs || true
+    exit "$rc"
+}
+trap cleanup_on_exit EXIT
+preserve_outputs results .oxo-flow logs
+echo "==> Output preservation safety checks"
+bash test/preserve_outputs_test.sh
 rm -rf results .oxo-flow logs
 
 echo "==> static contract checks (offline)"

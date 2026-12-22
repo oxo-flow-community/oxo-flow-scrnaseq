@@ -77,7 +77,7 @@ fi
 [config]
 # --aligner / --protocol. The port implements ALL upstream aligner branches:
 # simpleaf (upstream nf-core/scrnaseq 4.2.0 default aligner; also the default
-# here so the default path runs on the conda-only bench host), kallisto
+# here so the default path runs on the conda-only hosts), kallisto
 # (kallisto/bustools), star (STARsolo), cellranger (count or multi) and
 # cellrangerarc (multiome ATAC+GEX). Protocol values are mapped per aligner
 # inside the alignment rules (upstream protocols.json); 'auto' is only valid
