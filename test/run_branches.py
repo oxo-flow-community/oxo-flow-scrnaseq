@@ -2261,6 +2261,89 @@ def test_arc_prebuilt_reference_guard():
         sb.cleanup()
 
 
+def test_arc_staged_publish_rollback():
+    """cellrangerarc_mkref must stage the new reference beside DEST (same
+    filesystem, atomic rename) and roll back cleanly when the final publish
+    rename fails: old reference intact, no stage or move-aside leftovers."""
+    sb = Sandbox("cr-arc-staged-publish")
+    try:
+        refs = sb.repo / "refs"
+        (refs / "refdata.fa").write_text(">chr1\nACGTACGT\n")
+        gtf = 'chr1\ttest\tgene\t1\t4\t.\t+\t.\tgene_id "g1";\n'
+        (refs / "refdata_genes.gtf").write_text(gtf)
+        (refs / "cellrangerarc.filtered.gtf").write_text(gtf)
+        built = refs / "built_arc"
+        (built / "fasta").mkdir(parents=True)
+        (built / "fasta" / "old.fa").write_text("old\n")
+        (built / "reference.json").write_text('{"old": true}\n')
+        (built / ".oxo-flow-built-reference").write_text("built\n")
+        real_mv = shutil.which("mv")
+        shim = sb.bin / "mv"
+        shim.write_text(
+            "#!/bin/sh\n"
+            'prev=""\n'
+            'src=""; dst=""\n'
+            'for a in "$@"; do\n'
+            '    if [ "$prev" = "--" ]; then\n'
+            '        if [ -z "$src" ]; then src="$a"; else dst="$a"; fi\n'
+            "    fi\n"
+            '    prev="$a"\n'
+            "done\n"
+            'case "$dst" in\n'
+            "    *refs/built_arc)\n"
+            '        case "$src" in\n'
+            "            *.cellrangerarc_mkref-stage.*)\n"
+            '                echo "injected staged-publish failure" >&2\n'
+            "                exit 1\n"
+            "                ;;\n"
+            "        esac\n"
+            "        ;;\n"
+            "esac\n"
+            'exec "%s" "$@"\n' % real_mv)
+        shim.chmod(0o755)
+        p = sb.run("--arg", "aligner=cellrangerarc", "--arg", "protocol=auto",
+                   "--arg", "cellrangerarc_reference=refs/built_arc",
+                   "--arg", "skip_fastqc=true", "--arg", "skip_multiqc=true",
+                   "--arg", "skip_cellbender=true",
+                   "-t", "cellrangerarc_mkref", j=1, expect=1)
+        out = p.stdout + p.stderr
+        check("failed to publish new reference" in out,
+              "arc staged rollback: missing publish-failure diagnostic: %s" % out[-500:])
+        check((built / "reference.json").read_text() == '{"old": true}\n',
+              "arc staged rollback: old reference content not restored")
+        check((built / "fasta" / "old.fa").read_text() == "old\n",
+              "arc staged rollback: old reference files lost")
+        check((built / ".oxo-flow-built-reference").is_file(),
+              "arc staged rollback: built marker lost on rollback")
+        check(not any(q.name.startswith("built_arc.oxo-old")
+                      for q in refs.iterdir()),
+              "arc staged rollback: move-aside backup leaked")
+        check(not any(q.name.startswith(".cellrangerarc_mkref-stage.")
+                      for q in refs.iterdir()),
+              "arc staged rollback: staging directory leaked")
+
+        # Without the injected failure the staged publish succeeds; the stage
+        # copy always sits beside DEST, so this holds even when TMPDIR scratch
+        # lives on a different filesystem (the previous direct mv from TMPDIR
+        # was a non-atomic cross-device copy+delete there).
+        shim.unlink()
+        p = sb.run("--arg", "aligner=cellrangerarc", "--arg", "protocol=auto",
+                   "--arg", "cellrangerarc_reference=refs/built_arc",
+                   "--arg", "skip_fastqc=true", "--arg", "skip_multiqc=true",
+                   "--arg", "skip_cellbender=true",
+                   "-t", "cellrangerarc_mkref", j=1, expect=0)
+        check('"stub":"arc"' in (built / "reference.json").read_text(),
+              "arc staged publish: new reference not published after rollback recovery")
+        check(not any(q.name.startswith(".cellrangerarc_mkref-stage.")
+                      for q in refs.iterdir()),
+              "arc staged publish: staging directory leaked")
+        check(not any(q.name.startswith("built_arc.oxo-old")
+                      for q in refs.iterdir()),
+              "arc staged publish: move-aside backup leaked")
+    finally:
+        sb.cleanup()
+
+
 TESTS = [
     test_default_simpleaf,
     test_scratch_concurrency,
@@ -2276,6 +2359,7 @@ TESTS = [
     test_malicious_reference_paths,
     test_dryrun_branch_matrix,
     test_arc_prebuilt_reference_guard,
+    test_arc_staged_publish_rollback,
 ]
 
 

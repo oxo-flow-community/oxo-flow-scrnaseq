@@ -1666,7 +1666,29 @@ cellranger-arc mkref --config="$WORK/config" --nthreads {effective_threads}
 # unmarked existing directory is always treated as a user prebuilt reference.
 : > "$WORK/$GENOME_NAME/.oxo-flow-built-reference"
 mkdir -p "$(dirname "$DEST")"
+# Stage the freshly built reference beside its final location (same
+# filesystem) before publishing. TMPDIR scratch may live on a different
+# filesystem than refs/, where a direct mv degrades to a non-atomic
+# copy+delete whose partial failure would leave a broken, unmarked DEST that
+# later reruns refuse to touch. Staging first keeps the publish an atomic
+# same-filesystem rename and never displaces the existing reference until a
+# complete copy of the new reference exists.
+STAGE=""
+if ! STAGE=$(mktemp -d "$(dirname -- "$DEST")/.cellrangerarc_mkref-stage.XXXXXX") \
+    || ! cp -a -- "$WORK/$GENOME_NAME/." "$STAGE/" \
+    || [ ! -s "$STAGE/reference.json" ]; then
+    [ -z "$STAGE" ] || rm -rf -- "$STAGE"
+    echo "ERROR: could not stage a complete copy of the new reference beside '$DEST'; existing reference left untouched" >&2
+    exit 1
+fi
 if [ -e "$DEST" ] || [ -L "$DEST" ]; then
+    # Publish-time re-check (TOCTOU): the reuse guard ran before mkref; if an
+    # unmarked (user prebuilt) directory appeared meanwhile, never displace it.
+    if [ ! -f "$DEST/.oxo-flow-built-reference" ]; then
+        rm -rf -- "$STAGE"
+        echo "ERROR: '$DEST' appeared or changed while cellrangerarc_mkref ran and is not marked as workflow-built; refusing to displace it. Remove it or set build_cellranger_index=false and rerun." >&2
+        exit 1
+    fi
     OLD_DEST="$DEST.oxo-old.$$"
     n=0
     while [ -e "$OLD_DEST" ] || [ -L "$OLD_DEST" ]; do
@@ -1674,15 +1696,21 @@ if [ -e "$DEST" ] || [ -L "$DEST" ]; then
         OLD_DEST="$DEST.oxo-old.$$.$n"
     done
     mv -- "$DEST" "$OLD_DEST"
-    if ! mv -- "$WORK/$GENOME_NAME" "$DEST"; then
+    if ! mv -- "$STAGE" "$DEST"; then
         mv -- "$OLD_DEST" "$DEST" 2>/dev/null || echo "ERROR: could not restore previous reference from '$OLD_DEST'" >&2
+        rm -rf -- "$STAGE" 2>/dev/null || true
         echo "ERROR: failed to publish new reference to $DEST" >&2
         exit 1
     fi
     rm -rf -- "$OLD_DEST"
 else
-    mv -- "$WORK/$GENOME_NAME" "$DEST"
+    if ! mv -- "$STAGE" "$DEST"; then
+        rm -rf -- "$STAGE" 2>/dev/null || true
+        echo "ERROR: failed to publish new reference to $DEST" >&2
+        exit 1
+    fi
 fi
+STAGE=""
 [ -s "$DEST/reference.json" ] || { echo "ERROR: failed to publish $DEST/reference.json" >&2; exit 1; }
 [ -f "$DEST/.oxo-flow-built-reference" ] || { echo "ERROR: failed to mark built reference at $DEST" >&2; exit 1; }
 """

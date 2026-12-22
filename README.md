@@ -275,7 +275,7 @@ currently ignored (not ported). The main locations are:
 | `results/simpleaf/<sample>/simpleaf_quant/af_quant/` | `simpleaf_quant` | simpleaf/alevin-fry quantification output. |
 | `results/simpleaf/<sample>/qcatch/` | `qcatch` | QCatch report HTML, filtered h5ad and metrics CSV (`skip_qcatch=true` disables). |
 | `results/kallisto/<sample>.count/` | `kallistobustools_count` | kallisto/bustools count output. |
-| `results/star/<sample>/` | `star_align` | STARsolo `Solo.out/` and `Log.final.out` (plus BAM when `save_align_intermeds=true`). |
+| `results/star/<sample>/` | `star_align` | STARsolo `<sample>.Solo.out/` and `Log.final.out` (plus BAM when `save_align_intermeds=true`). |
 | `results/<aligner>/mtx_conversions/` | `mtx_to_h5ad_*`, `anndata_barcodes`, `concat_h5ad_*` | Per-sample and combined `*.h5ad` matrices (`raw`, `filtered`, `cellbender_filter`). |
 | `results/<aligner>/<sample>/cellbender_removebackground/` | `cellbender_removebackground` | CellBender filtered h5 and barcodes CSV (skipped for `cellrangerarc` or `skip_cellbender=true`). |
 | `results/<aligner>/mtx_conversions/*.{seurat,sce}.rds` | `anndatar_convert_*` | Per-sample and combined Seurat / SingleCellExperiment RDS exports (default-on for applicable h5ads). |
@@ -312,7 +312,7 @@ empty = off); the eight Cell Ranger / cellranger-arc rules use
 |---|---|---|
 | `aligner` | "simpleaf" | `simpleaf` (default), `cellranger`, `cellrangerarc`, `kallisto`, `star`; `cellranger_multi=true` selects the cellranger multiome branch (use `aligner="cellranger"`, not `"cellranger_multi"`) |
 | `protocol` | "10XV2" | `10XV1`-`10XV4`, `dropseq`, `smartseq` (kallisto/star only), or `auto` (cellranger/cellrangerarc only); simpleaf/kallisto/star fail fast on `auto` |
-| `expected_cells` | (empty) | int; global expected-cells hint passed as `--expect-cells` (simpleaf) / `--soloCellFilter` hint (STAR) / `--expect-cells` (Cell Ranger) when non-empty; set with `--arg expected_cells=...`. The samplesheet `expected_cells` column is consumed only by CONCAT_H5AD metadata; per-sample aligner values are not supported |
+| `expected_cells` | (empty) | int; global expected-cells hint passed as `--expect-cells` (simpleaf, Cell Ranger and cellranger-arc) / `--soloCellFilter` hint (STAR) when non-empty; set with `--arg expected_cells=...`. The samplesheet `expected_cells` column is consumed only by CONCAT_H5AD metadata; per-sample aligner values are not supported |
 | `save_align_intermeds` | true | bool; default true; `--create-bam true` for Cell Ranger / publish the BAM for STAR |
 | `out_dir` | "results" | currently **ignored / not ported** (accepted for upstream compatibility); all outputs always land under `results/` in the workflow directory |
 | `cellranger_localmem` | 0 | int; GB; 0 = auto-size to 2/3 of currently free RAM (1 GB floor), never effective total; set to force `--localmem` |
