@@ -77,7 +77,7 @@ fi
 [config]
 # --aligner / --protocol. The port implements ALL upstream aligner branches:
 # simpleaf (upstream nf-core/scrnaseq 4.2.0 default aligner; also the default
-# here so the default path runs on the conda-only bench host), kallisto
+# here so the default path runs on the conda-only hosts), kallisto
 # (kallisto/bustools), star (STARsolo), cellranger (count or multi) and
 # cellrangerarc (multiome ATAC+GEX). Protocol values are mapped per aligner
 # inside the alignment rules (upstream protocols.json); 'auto' is only valid
@@ -91,9 +91,9 @@ fi
 # `cellranger` / `cellranger-arc` executable is already on PATH.
 aligner = "simpleaf"
 protocol = "10XV2"         # cellranger/arc: 'auto' or 10XV1-4; simpleaf/kallisto/star: 10XV1-4/dropseq(/smartseq)
-expected_cells = ""        # samplesheet `expected_cells` column -> --expect-cells/--soloCellFilter when set
+expected_cells = ""        # global --expect-cells (simpleaf/cellranger/cellrangerarc) / STAR --soloCellFilter hint; samplesheet column is CONCAT_H5AD metadata only
 save_align_intermeds = true   # -> `--create-bam true` (cellranger) / publish the BAM (star)
-out_dir = "results"
+out_dir = "results"        # upstream --outdir; NOT wired in this port (no-op): all outputs always land under results/ in the workflow directory
 
 # GB passed to cellranger's --localmem (mkref/count). 0 = auto: 2/3 of
 # the actually-free physical memory (/proc/meminfo MemAvailable, 1 GB
@@ -137,7 +137,11 @@ skip_cellrangermulti_vdjref = false   # upstream same name: skip the VDJ referen
 cellranger_multi_fb_reference = ""    # upstream --fb_reference: feature-barcoding reference (antibody/CRISPR)
 cellranger_multi_barcodes = ""        # upstream --cellranger_multi_barcodes: barcode table (sample,multiplexed_sample_id,description[,cmo_ids])
 
-# cellrangerarc reference (multiome ATAC+GEX)
+# cellrangerarc reference (multiome ATAC+GEX): build when
+# build_cellranger_index=true, or point cellrangerarc_reference at a prebuilt
+# directory with build_cellranger_index=false. The mkref shell never
+# overwrites/deletes an existing unmarked reference: it reuses a valid
+# prebuilt reference and fails closed if that directory lacks reference.json.
 cellrangerarc_reference = "refs/cellrangerarc_reference"
 cellrangerarc_config = ""   # optional mkref config json (upstream --cellrangerarc_config); auto-generated when empty
 
@@ -1613,6 +1617,20 @@ case "$GENOME_NAME" in
         exit 1
         ;;
 esac
+# Prebuilt-reference safety: only a reference directory marked as built by
+# this workflow may be replaced. An existing unmarked directory is treated as
+# a user prebuilt reference and reused as-is (never deleted or overwritten);
+# set build_cellranger_index=false to skip the builder rules explicitly.
+if [ -e "$DEST" ] || [ -L "$DEST" ]; then
+    if [ ! -f "$DEST/.oxo-flow-built-reference" ]; then
+        if [ -s "$DEST/reference.json" ]; then
+            echo "WARNING: existing cellrangerarc_reference '$DEST' was not built by this workflow; reusing it as a prebuilt reference without rebuilding (set build_cellranger_index=false to skip the reference-builder rules explicitly)." >&2
+            exit 0
+        fi
+        echo "ERROR: refusing to overwrite existing cellrangerarc_reference '$DEST': it was not built by this workflow and has no reference.json. Set build_cellranger_index=false to use a prebuilt reference, or choose a new dedicated path under refs/." >&2
+        exit 1
+    fi
+fi
 FASTA_ABS=$(realpath "$FASTA_IN")
 GTF_ABS=$(realpath "$GTF_IN")
 case "${TMPDIR:-/tmp}" in
@@ -1644,10 +1662,29 @@ cd "$WORK"
 cellranger-arc mkref --config="$WORK/config" --nthreads {effective_threads}
 [ -d "$WORK/$GENOME_NAME" ] || { echo "ERROR: cellranger-arc mkref did not create genome directory '$GENOME_NAME' (config genome must be the plain basename of cellrangerarc_reference=$REF_PATH)" >&2; exit 1; }
 [ -s "$WORK/$GENOME_NAME/reference.json" ] || { echo "ERROR: cellranger-arc mkref did not produce $GENOME_NAME/reference.json" >&2; exit 1; }
-rm -rf "$DEST"
+# Mark the built reference so a later rerun can replace it safely; an
+# unmarked existing directory is always treated as a user prebuilt reference.
+: > "$WORK/$GENOME_NAME/.oxo-flow-built-reference"
 mkdir -p "$(dirname "$DEST")"
-mv "$WORK/$GENOME_NAME" "$DEST"
+if [ -e "$DEST" ] || [ -L "$DEST" ]; then
+    OLD_DEST="$DEST.oxo-old.$$"
+    n=0
+    while [ -e "$OLD_DEST" ] || [ -L "$OLD_DEST" ]; do
+        n=$((n + 1))
+        OLD_DEST="$DEST.oxo-old.$$.$n"
+    done
+    mv -- "$DEST" "$OLD_DEST"
+    if ! mv -- "$WORK/$GENOME_NAME" "$DEST"; then
+        mv -- "$OLD_DEST" "$DEST" 2>/dev/null || echo "ERROR: could not restore previous reference from '$OLD_DEST'" >&2
+        echo "ERROR: failed to publish new reference to $DEST" >&2
+        exit 1
+    fi
+    rm -rf -- "$OLD_DEST"
+else
+    mv -- "$WORK/$GENOME_NAME" "$DEST"
+fi
 [ -s "$DEST/reference.json" ] || { echo "ERROR: failed to publish $DEST/reference.json" >&2; exit 1; }
+[ -f "$DEST/.oxo-flow-built-reference" ] || { echo "ERROR: failed to mark built reference at $DEST" >&2; exit 1; }
 """
 
 log = "logs/cellrangerarc_mkref.log"
