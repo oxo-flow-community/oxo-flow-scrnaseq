@@ -11,11 +11,19 @@ PYTHON=${PYTHON:-python3}
 # backing up any pre-existing user outputs and restoring them on exit.
 source test/lib_preserve.sh
 ARC_PREBUILT_DIR=""
+# Dry-run/debug plan output is scratch: stage it under one mktemp directory
+# that the EXIT trap removes, instead of leaving PID-named plan files
+# directly in /tmp where an early abort leaks them.
+DRYRUN_DIR="$(mktemp -d "${TMPDIR:-/tmp}/oxo-scrnaseq-dryrun.XXXXXX")"
 cleanup_on_exit() {
     local rc=$?
     local restore_rc=0
     if [ -n "$ARC_PREBUILT_DIR" ]; then
         rmdir -- "$ARC_PREBUILT_DIR" 2>/dev/null || true
+    fi
+    if [ -n "${DRYRUN_DIR:-}" ]; then
+        chmod -R u+rwX "$DRYRUN_DIR" 2>/dev/null || true
+        rm -rf -- "$DRYRUN_DIR"
     fi
     restore_outputs || restore_rc=$?
     if [ "$restore_rc" -ne 0 ]; then
@@ -45,55 +53,51 @@ echo "==> lint (warnings are acceptable, errors are not)"
 "$OXO" lint main.oxoflow
 
 echo "==> dry-run with default config (simpleaf / 10XV2)"
-"$OXO" dry-run main.oxoflow --samples first:1 > /tmp/oxo-dryrun-$$.txt 2>&1
-grep -Eq "would run:|would execute|To execute:" /tmp/oxo-dryrun-$$.txt
-grep -Eq '^  [0-9]+\. simpleaf_index  \[run:' /tmp/oxo-dryrun-$$.txt
-grep -Eq '^  [0-9]+\. simpleaf_quant_cohort_S1  \[run:' /tmp/oxo-dryrun-$$.txt
-grep -Eq '^  [0-9]+\. qcatch_cohort_S1  \[run:' /tmp/oxo-dryrun-$$.txt
-grep -Eq '^  [0-9]+\. multiqc  \[run:' /tmp/oxo-dryrun-$$.txt
+"$OXO" dry-run main.oxoflow --samples first:1 > "$DRYRUN_DIR/oxo-dryrun-$$.txt" 2>&1
+grep -Eq "would run:|would execute|To execute:" "$DRYRUN_DIR/oxo-dryrun-$$.txt"
+grep -Eq '^  [0-9]+\. simpleaf_index  \[run:' "$DRYRUN_DIR/oxo-dryrun-$$.txt"
+grep -Eq '^  [0-9]+\. simpleaf_quant_cohort_S1  \[run:' "$DRYRUN_DIR/oxo-dryrun-$$.txt"
+grep -Eq '^  [0-9]+\. qcatch_cohort_S1  \[run:' "$DRYRUN_DIR/oxo-dryrun-$$.txt"
+grep -Eq '^  [0-9]+\. multiqc  \[run:' "$DRYRUN_DIR/oxo-dryrun-$$.txt"
 for gated in cellranger_mkgtf cellranger_count_cohort_S1 cellrangerarc_count_cohort_S1 \
              kallistobustools_count_cohort_S1 star_align_cohort_S1 \
              star_genomegenerate concat_h5ad_filtered concat_h5ad_raw; do
-    if grep -Eq "^  [0-9]+\. ${gated}  \[run:" /tmp/oxo-dryrun-$$.txt; then
+    if grep -Eq "^  [0-9]+\. ${gated}  \[run:" "$DRYRUN_DIR/oxo-dryrun-$$.txt"; then
         echo "gated branch unexpectedly in default plan: $gated"
         exit 1
     fi
 done
-rm -f /tmp/oxo-dryrun-$$.txt
 
 echo "==> dry-run with cellranger_multi enabled (count skipped, multi planned)"
 "$OXO" dry-run main.oxoflow --samples first:1 --arg aligner=cellranger \
-    --arg cellranger_multi=true > /tmp/oxo-dryrun-multi-$$.txt 2>&1
-grep -Eq '^  [0-9]+\. cellranger_multi_cohort_S1  \[run:' /tmp/oxo-dryrun-multi-$$.txt \
+    --arg cellranger_multi=true > "$DRYRUN_DIR/oxo-dryrun-multi-$$.txt" 2>&1
+grep -Eq '^  [0-9]+\. cellranger_multi_cohort_S1  \[run:' "$DRYRUN_DIR/oxo-dryrun-multi-$$.txt" \
     || { echo "cellranger_multi not in multi-enabled plan"; exit 1; }
-grep -Eq '^  [0-9]+\. cellranger_count_cohort_S1  \[skip:' /tmp/oxo-dryrun-multi-$$.txt \
+grep -Eq '^  [0-9]+\. cellranger_count_cohort_S1  \[skip:' "$DRYRUN_DIR/oxo-dryrun-multi-$$.txt" \
     || { echo "cellranger_count not skipped with cellranger_multi=true"; exit 1; }
-rm -f /tmp/oxo-dryrun-multi-$$.txt
 
 echo "==> dry-run cellranger_multi with prebuilt GEX reference and build_cellranger_index=false"
 echo "    (VDJ reference build still scheduled: mkgtf+mkvdjref run, mkref skipped)"
 "$OXO" dry-run main.oxoflow --samples first:1 --arg aligner=cellranger \
     --arg cellranger_multi=true --arg build_cellranger_index=false \
     --arg cellranger_multi_gex_reference=refs/prebuilt_cr \
-    > /tmp/oxo-dryrun-multipre-$$.txt 2>&1
-grep -Eq '^  [0-9]+\. cellranger_multi_cohort_S1  \[run:' /tmp/oxo-dryrun-multipre-$$.txt \
+    > "$DRYRUN_DIR/oxo-dryrun-multipre-$$.txt" 2>&1
+grep -Eq '^  [0-9]+\. cellranger_multi_cohort_S1  \[run:' "$DRYRUN_DIR/oxo-dryrun-multipre-$$.txt" \
     || { echo "cellranger_multi not planned with prebuilt GEX ref"; exit 1; }
-grep -Eq '^  [0-9]+\. cellranger_mkref  \[skip:' /tmp/oxo-dryrun-multipre-$$.txt \
+grep -Eq '^  [0-9]+\. cellranger_mkref  \[skip:' "$DRYRUN_DIR/oxo-dryrun-multipre-$$.txt" \
     || { echo "cellranger_mkref not skipped with build_cellranger_index=false"; exit 1; }
 for gated in cellranger_mkgtf cellranger_mkvdjref; do
-    grep -Eq "^  [0-9]+\. ${gated}  \[run:" /tmp/oxo-dryrun-multipre-$$.txt \
+    grep -Eq "^  [0-9]+\. ${gated}  \[run:" "$DRYRUN_DIR/oxo-dryrun-multipre-$$.txt" \
         || { echo "${gated} not scheduled for prebuilt GEX + VDJ ref build"; exit 1; }
 done
-rm -f /tmp/oxo-dryrun-multipre-$$.txt
 
 echo "==> dry-run prebuilt-index branches (build rules skipped)"
 "$OXO" dry-run main.oxoflow --samples first:1 --arg simpleaf_index=refs/prebuilt_sa \
-    > /tmp/oxo-dryrun-sa-$$.txt 2>&1
-grep -Eq '^  [0-9]+\. simpleaf_index  \[skip:' /tmp/oxo-dryrun-sa-$$.txt \
+    > "$DRYRUN_DIR/oxo-dryrun-sa-$$.txt" 2>&1
+grep -Eq '^  [0-9]+\. simpleaf_index  \[skip:' "$DRYRUN_DIR/oxo-dryrun-sa-$$.txt" \
     || { echo "simpleaf_index not skipped for prebuilt index"; exit 1; }
-grep -Eq '^  [0-9]+\. simpleaf_quant_cohort_S1  \[run:' /tmp/oxo-dryrun-sa-$$.txt \
+grep -Eq '^  [0-9]+\. simpleaf_quant_cohort_S1  \[run:' "$DRYRUN_DIR/oxo-dryrun-sa-$$.txt" \
     || { echo "simpleaf_quant not scheduled with prebuilt index"; exit 1; }
-rm -f /tmp/oxo-dryrun-sa-$$.txt
 
 echo "==> dry-run cellrangerarc prebuilt reference (requires build_cellranger_index=false)"
 ARC_PREBUILT_DIR="refs/oxo-dryrun-prebuilt-arc-$$"
@@ -101,36 +105,33 @@ mkdir -p "$ARC_PREBUILT_DIR"
 "$OXO" dry-run main.oxoflow --samples first:1 --arg aligner=cellrangerarc \
     --arg protocol=auto --arg build_cellranger_index=false \
     --arg cellrangerarc_reference="$ARC_PREBUILT_DIR" \
-    > /tmp/oxo-dryrun-arc-$$.txt 2>&1
-grep -Eq '^  [0-9]+\. cellrangerarc_mkgtf  \[skip:' /tmp/oxo-dryrun-arc-$$.txt \
+    > "$DRYRUN_DIR/oxo-dryrun-arc-$$.txt" 2>&1
+grep -Eq '^  [0-9]+\. cellrangerarc_mkgtf  \[skip:' "$DRYRUN_DIR/oxo-dryrun-arc-$$.txt" \
     || { echo "cellrangerarc_mkgtf not skipped for prebuilt reference"; exit 1; }
-grep -Eq '^  [0-9]+\. cellrangerarc_mkref  \[skip:' /tmp/oxo-dryrun-arc-$$.txt \
+grep -Eq '^  [0-9]+\. cellrangerarc_mkref  \[skip:' "$DRYRUN_DIR/oxo-dryrun-arc-$$.txt" \
     || { echo "cellrangerarc_mkref not skipped for prebuilt reference"; exit 1; }
-grep -Eq '^  [0-9]+\. cellrangerarc_count_cohort_S1  \[run:' /tmp/oxo-dryrun-arc-$$.txt \
+grep -Eq '^  [0-9]+\. cellrangerarc_count_cohort_S1  \[run:' "$DRYRUN_DIR/oxo-dryrun-arc-$$.txt" \
     || { echo "cellrangerarc_count not scheduled with prebuilt reference"; exit 1; }
 rmdir -- "$ARC_PREBUILT_DIR"
 ARC_PREBUILT_DIR=""
-rm -f /tmp/oxo-dryrun-arc-$$.txt
 
 echo "==> debug: expanded commands contain no literal {wildcards}"
-"$OXO" debug main.oxoflow > /tmp/oxo-debug-$$.txt 2>&1
-if grep -F -q '{sample}' /tmp/oxo-debug-$$.txt || grep -F -q '{config.' /tmp/oxo-debug-$$.txt; then
+"$OXO" debug main.oxoflow > "$DRYRUN_DIR/oxo-debug-$$.txt" 2>&1
+if grep -F -q '{sample}' "$DRYRUN_DIR/oxo-debug-$$.txt" || grep -F -q '{config.' "$DRYRUN_DIR/oxo-debug-$$.txt"; then
     echo "unexpanded wildcards in debug output"
     exit 1
 fi
-rm -f /tmp/oxo-debug-$$.txt
 
 echo "==> debug: cellranger_count maps protocol 10XV2 to SC3Pv2 (never raw --chemistry 10XV2)"
-"$OXO" debug main.oxoflow -r cellranger_count > /tmp/oxo-debug-cr-$$.txt 2>&1
-grep -F -q '10XV2) CHEM="SC3Pv2"' /tmp/oxo-debug-cr-$$.txt \
+"$OXO" debug main.oxoflow -r cellranger_count > "$DRYRUN_DIR/oxo-debug-cr-$$.txt" 2>&1
+grep -F -q '10XV2) CHEM="SC3Pv2"' "$DRYRUN_DIR/oxo-debug-cr-$$.txt" \
     || { echo "cellranger_count debug missing SC3Pv2 mapping"; exit 1; }
-grep -F -q -- '--chemistry "$CHEM"' /tmp/oxo-debug-cr-$$.txt \
+grep -F -q -- '--chemistry "$CHEM"' "$DRYRUN_DIR/oxo-debug-cr-$$.txt" \
     || { echo "cellranger_count debug does not pass mapped \$CHEM"; exit 1; }
-if grep -F -q -- '--chemistry 10XV2' /tmp/oxo-debug-cr-$$.txt; then
+if grep -F -q -- '--chemistry 10XV2' "$DRYRUN_DIR/oxo-debug-cr-$$.txt"; then
     echo "cellranger_count debug still passes raw protocol as chemistry"
     exit 1
 fi
-rm -f /tmp/oxo-debug-cr-$$.txt
 
 echo "==> real script semantic/numeric tests (concat metadata, STAR Velocyto layers, kallisto determinism, GTF filter, safe paths)"
 REAL_PY=${REAL_H5AD_PYTHON:-python3}
